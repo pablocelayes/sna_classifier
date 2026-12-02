@@ -862,7 +862,7 @@ print(f"\nBest validation F1: {best_val_f1:.4f}")
 print(f"Baseline SVC combined F1 from 3.1: 0.8520")
 print(f"Improvement over baseline: {best_val_f1 - 0.8520:+.4f}")
 
-# Save best params with metadata matching what 3.1 expects in hparams_from_gpu_tuning.json
+# Save best params with metadata matching what 3.1 and train_gnn.py expect in hparams_from_gpu_tuning_v2.json
 import json
 best_hparams = dict(best_params)
 best_hparams["train_chunk_size"] = TRAIN_CHUNK_SIZE
@@ -1128,6 +1128,9 @@ model, history = train_model(
     patience=20,  # Full patience for final training
     log_every_n_steps=200,
     mixed_precision=False,
+    # Legacy schedule (per-epoch LR, micro-batch step counting) for reproducibility
+    scheduler_mode="epoch",
+    count_optimizer_steps=False,
 )
 
 # Save best model weights

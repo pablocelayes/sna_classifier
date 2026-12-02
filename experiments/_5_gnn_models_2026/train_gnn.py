@@ -117,16 +117,28 @@ def parse_args():
                    help="Pre-trained weights for warm start ('none' = train from scratch).")
 
     g = p.add_argument_group("training")
-    g.add_argument("--epochs", type=int, default=2)
+    g.add_argument("--epochs", type=int, default=4)
     g.add_argument("--batch-size", type=int, default=128)
     g.add_argument("--train-chunk-size", type=int, default=10,
                    help="Users per chunk for on-the-fly sample generation.")
     g.add_argument("--dropout", type=float, default=0.1)
     g.add_argument("--drop-edge-rate", type=float, default=0.1)
-    g.add_argument("--log-every-n-steps", type=int, default=2000)
+    g.add_argument("--log-every-n-steps", type=int, default=2000,
+                   help="Checkpoint every N steps (optimizer steps, or micro-batches with "
+                        "--no-count-optimizer-steps).")
     g.add_argument("--train-f1-every-n-epochs", type=none_or_int, default=1)
     g.add_argument("--patience-steps", type=none_or_int, default=30_000,
-                   help="Early stopping in steps without val F1 improvement ('none' = disabled).")
+                   help="Early stopping in steps without val F1 improvement ('none' = disabled). "
+                        "Same unit as --log-every-n-steps.")
+    g.add_argument("--lr-schedule", choices=["linear", "cosine"], default="linear",
+                   help="Decay after warmup (per-step scheduler only). Overridden by the "
+                        "hparams file's 'lr_schedule' if present.")
+    g.add_argument("--scheduler-mode", choices=["step", "epoch"], default="step",
+                   help="'step': per-optimizer-step LambdaLR, warmup from 0 (matches the 3.2b "
+                        "tuning notebook). 'epoch': legacy per-epoch LinearLR(0.1x) -> cosine.")
+    g.add_argument("--count-optimizer-steps", action=argparse.BooleanOptionalAction, default=True,
+                   help="Count steps/logging/patience in optimizer steps (matches 3.2b). "
+                        "--no-count-optimizer-steps counts micro-batches (legacy).")
     g.add_argument("--gradient-accumulation-steps", type=none_or_int, default=8)
     g.add_argument("--mixed-precision", action=argparse.BooleanOptionalAction, default=False)
     g.add_argument("--target-pos-rate", type=none_or_float, default=0.10,
@@ -225,6 +237,7 @@ def apply_hparam_overrides(args):
     args.dropout = tuned.get("dropout", args.dropout)
     args.drop_edge_rate = tuned.get("drop_edge_rate", args.drop_edge_rate)
     args.finetune_warmup_epochs = tuned.get("warmup_epochs", args.finetune_warmup_epochs)
+    args.lr_schedule = tuned.get("lr_schedule", args.lr_schedule)
     args.tuned_lr = tuned.get("lr")
     args.tuned_wd = tuned.get("weight_decay")
     print(f"Loaded tuned hparams from: {args.hparams_file}")
@@ -994,6 +1007,9 @@ def start_mlflow(args, n_train_users, lr, wd, warmup):
         "gradient_accumulation_steps": args.gradient_accumulation_steps or 1,
         "mixed_precision": args.mixed_precision,
         "log_every_n_steps": args.log_every_n_steps,
+        "lr_schedule": args.lr_schedule,
+        "scheduler_mode": args.scheduler_mode,
+        "count_optimizer_steps": args.count_optimizer_steps,
         "train_f1_every_n_epochs": args.train_f1_every_n_epochs or "disabled",
         "max_val_samples": args.max_val_samples or "all",
         "max_train_eval_samples": args.max_train_eval_samples or "all",
@@ -1282,6 +1298,9 @@ def main():
                 train_f1_every_n_epochs=args.train_f1_every_n_epochs,
                 train_eval_loader=train_eval_loader,
                 on_checkpoint=make_checkpoint_callback(mlflow_mod),
+                lr_schedule=args.lr_schedule,
+                scheduler_mode=args.scheduler_mode,
+                count_optimizer_steps=args.count_optimizer_steps,
             )
         finalize(args, history, mlflow_mod)
         status = "FINISHED"

@@ -718,6 +718,9 @@ model, history = train_model(
     log_every_n_steps=200,
     mixed_precision=False,
     progress_every_n_steps=50,
+    # Legacy schedule (per-epoch LR, micro-batch step counting) for reproducibility
+    scheduler_mode="epoch",
+    count_optimizer_steps=False,
 )
 
 # Save best model weights

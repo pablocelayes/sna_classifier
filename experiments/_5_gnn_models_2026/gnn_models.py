@@ -408,7 +408,9 @@ def train_model(model, train_loader, val_loader, experiment_dir,
                 weight_decay=1e-3, resume=False, gradient_accumulation_steps=None,
                 mixed_precision=False, train_f1_every_n_epochs=1,
                 train_eval_loader=None,
-                on_checkpoint=None):
+                on_checkpoint=None,
+                lr_schedule="linear", scheduler_mode="step",
+                count_optimizer_steps=True):
     """Unified training loop with checkpointing and configurable settings.
 
     Args:
@@ -440,6 +442,18 @@ def train_model(model, train_loader, val_loader, experiment_dir,
         on_checkpoint: optional callback(history, global_step, is_epoch_end) invoked
             after each periodic checkpoint and end-of-epoch. Use for real-time
             MLflow logging without file polling.
+        lr_schedule: "linear" or "cosine" decay after warmup. Only used when
+            scheduler_mode="step" (epoch mode always uses cosine).
+        scheduler_mode: "step" (default, matches the Optuna tuning notebook 3.2b):
+            LambdaLR stepped after every optimizer step, linear warmup from 0
+            over lr_warmup_epochs worth of optimizer steps, then linear
+            (floored at 0.01x) or cosine decay to the end of training.
+            "epoch" (legacy): LinearLR warmup from 0.1x stepped once per epoch,
+            then CosineAnnealingLR over epochs.
+        count_optimizer_steps: if True (default, matches 3.2b), global_step,
+            log_every_n_steps and patience are counted in optimizer steps
+            (one per gradient_accumulation_steps micro-batches). If False
+            (legacy), they are counted in micro-batches.
 
     Returns:
         (model, history) — model loaded with best weights, and full training history dict.
@@ -456,8 +470,38 @@ def train_model(model, train_loader, val_loader, experiment_dir,
         lr=lr, weight_decay=weight_decay,
     )
 
-    # LR schedule: optional linear warmup → cosine decay
-    if lr_warmup_epochs > 0:
+    if scheduler_mode not in ("step", "epoch"):
+        raise ValueError(f"scheduler_mode must be 'step' or 'epoch', got {scheduler_mode!r}")
+    if lr_schedule not in ("linear", "cosine"):
+        raise ValueError(f"lr_schedule must be 'linear' or 'cosine', got {lr_schedule!r}")
+
+    _use_grad_accum = (gradient_accumulation_steps is not None and gradient_accumulation_steps > 1)
+    _accum = gradient_accumulation_steps if _use_grad_accum else 1
+
+    # steps_per_epoch is always in micro-batches (what the loader yields); it
+    # drives mid-epoch resume and progress printing.
+    steps_per_epoch = len(train_loader)
+    opt_steps_per_epoch = max(1, steps_per_epoch // _accum)
+    # Unit used for global_step / log_every_n_steps / patience
+    _step_unit = "optimizer steps" if count_optimizer_steps else "micro-batches"
+    _unit_steps_per_epoch = opt_steps_per_epoch if count_optimizer_steps else steps_per_epoch
+
+    if scheduler_mode == "step":
+        # Same as the 3.2b Optuna notebook: LambdaLR stepped per optimizer step.
+        _total_opt_steps = opt_steps_per_epoch * epochs
+        _warmup_opt_steps = opt_steps_per_epoch * lr_warmup_epochs
+
+        def _lr_lambda(step):
+            if step < _warmup_opt_steps:
+                return step / max(_warmup_opt_steps, 1)
+            progress = (step - _warmup_opt_steps) / max(_total_opt_steps - _warmup_opt_steps, 1)
+            if lr_schedule == "cosine":
+                return 0.5 * (1.0 + np.cos(np.pi * progress))
+            return max(0.01, 1.0 - progress)
+
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_lambda)
+    elif lr_warmup_epochs > 0:
+        # Legacy: linear warmup → cosine decay, stepped once per epoch
         warmup_scheduler = torch.optim.lr_scheduler.LinearLR(
             optimizer, start_factor=0.1, end_factor=1.0, total_iters=lr_warmup_epochs
         )
@@ -471,19 +515,23 @@ def train_model(model, train_loader, val_loader, experiment_dir,
     else:
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
 
-    steps_per_epoch = len(train_loader)
-    total_steps = steps_per_epoch * epochs
     n_train = train_loader.total_samples if hasattr(train_loader, 'total_samples') else '?'
     n_val = val_loader.total_samples if hasattr(val_loader, 'total_samples') else '?'
     print(f"Training on {device} | {n_train} train / {n_val} val samples")
     print(f"Trainable params: {sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
-    print(f"Steps/epoch: {steps_per_epoch} | Total steps: {total_steps} | "
-          f"Logging every {log_every_n_steps} steps")
-    print(f"LR warmup: {lr_warmup_epochs} epochs | weight_decay: {weight_decay} | "
-          f"patience: {patience}")
+    print(f"Micro-batches/epoch: {steps_per_epoch} | Optimizer steps/epoch: {opt_steps_per_epoch} | "
+          f"Total {_step_unit}: {_unit_steps_per_epoch * epochs}")
+    print(f"Logging every {log_every_n_steps} {_step_unit} | patience: {patience} checkpoints "
+          f"(= {patience * log_every_n_steps if patience else 'disabled'} {_step_unit})")
+    if scheduler_mode == "step":
+        print(f"LR schedule: per-step, warmup {lr_warmup_epochs} epochs "
+              f"({_warmup_opt_steps} optimizer steps, from 0) → {lr_schedule} decay "
+              f"| weight_decay: {weight_decay}")
+    else:
+        print(f"LR schedule: per-epoch (legacy), warmup {lr_warmup_epochs} epochs from 0.1x → cosine "
+              f"| weight_decay: {weight_decay}")
     print(f"Train F1 every: {train_f1_every_n_epochs} epochs")
 
-    _use_grad_accum = (gradient_accumulation_steps is not None and gradient_accumulation_steps > 1)
     batch_size = train_loader.batch_size if hasattr(train_loader, 'batch_size') else 256
     if _use_grad_accum:
         print(f"Gradient accumulation: {gradient_accumulation_steps} steps | "
@@ -503,7 +551,8 @@ def train_model(model, train_loader, val_loader, experiment_dir,
 
     best_val_f1 = 0
     best_epoch = 0
-    global_step = 0
+    global_step = 0   # in _step_unit (optimizer steps or micro-batches)
+    batch_step = 0    # always micro-batches (used for mid-epoch resume)
     running_loss = 0.0
     running_steps = 0
     start_epoch = 1
@@ -527,11 +576,13 @@ def train_model(model, train_loader, val_loader, experiment_dir,
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         scheduler.load_state_dict(ckpt["scheduler_state_dict"])
         global_step = ckpt["global_step"]
+        # Older checkpoints have no batch_step: global_step was in micro-batches then
+        batch_step = ckpt.get("batch_step", global_step)
         best_val_f1 = ckpt["best_val_f1"]
         steps_since_improvement = ckpt.get("steps_since_improvement", 0)
         saved_epoch = ckpt["epoch"]
         _steps_before_epoch = (saved_epoch - 1) * steps_per_epoch
-        _steps_completed_in_epoch = global_step - _steps_before_epoch
+        _steps_completed_in_epoch = batch_step - _steps_before_epoch
         if _steps_completed_in_epoch >= steps_per_epoch:
             start_epoch = saved_epoch + 1
         else:
@@ -594,15 +645,25 @@ def train_model(model, train_loader, val_loader, experiment_dir,
                 optimizer.zero_grad()
                 scaler.scale(loss).backward()
 
-            if not _use_grad_accum or step_in_epoch % gradient_accumulation_steps == 0:
+            _did_opt_step = not _use_grad_accum or step_in_epoch % gradient_accumulation_steps == 0
+            if _did_opt_step:
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad()
+                if scheduler_mode == "step":
+                    scheduler.step()
 
             loss_item = loss.item()
-            global_step += 1
+            batch_step += 1
+            if count_optimizer_steps:
+                if _did_opt_step:
+                    global_step += 1
+            else:
+                global_step += 1
+            # Only check the checkpoint condition when global_step just advanced
+            _step_advanced = _did_opt_step or not count_optimizer_steps
             running_loss += loss_item
             running_steps += 1
             epoch_loss_sum += loss_item
@@ -613,10 +674,10 @@ def train_model(model, train_loader, val_loader, experiment_dir,
                       f"loss: {loss_item:.4f} — {elapsed:.0f}s elapsed")
 
             # Periodic checkpoint
-            if global_step % log_every_n_steps == 0:
+            if _step_advanced and global_step % log_every_n_steps == 0:
                 avg_loss = running_loss / running_steps
-                print(f"\n  --- Checkpoint at step {global_step} "
-                      f"(epoch {epoch}/{epochs}, step {step_in_epoch}/{_remaining_steps}) ---")
+                print(f"\n  --- Checkpoint at step {global_step} ({_step_unit}) "
+                      f"(epoch {epoch}/{epochs}, micro-batch {step_in_epoch}/{_remaining_steps}) ---")
                 _steps_elapsed = time.time() - _last_checkpoint_time
                 print(f"    ⏱ Time since last checkpoint: {_fmt_duration(_steps_elapsed)}")
                 print(f"    Computing val F1 + val loss (single pass)...")
@@ -663,7 +724,8 @@ def train_model(model, train_loader, val_loader, experiment_dir,
                     _loader_st = train_loader.get_state() if hasattr(train_loader, 'get_state') else None
                     _save_checkpoint(checkpoint_path, epoch, global_step, model,
                                     optimizer, scheduler, best_val_f1,
-                                    steps_since_improvement, loader_state=_loader_st)
+                                    steps_since_improvement, loader_state=_loader_st,
+                                    batch_step=batch_step)
                     model.load_state_dict(torch.load(best_model_path, weights_only=True))
                     # Compute final train F1 on best model (using sampled loader)
                     print(f"    Computing train F1 on best model (epoch {best_epoch}, {_train_eval_label})...")
@@ -693,8 +755,13 @@ def train_model(model, train_loader, val_loader, experiment_dir,
             scaler.step(optimizer)
             scaler.update()
             optimizer.zero_grad()
+            if scheduler_mode == "step":
+                scheduler.step()
+            if count_optimizer_steps:
+                global_step += 1
 
-        scheduler.step()
+        if scheduler_mode == "epoch":
+            scheduler.step()
 
         # Free GPU cache between training and evaluation
         gc.collect()
@@ -751,7 +818,8 @@ def train_model(model, train_loader, val_loader, experiment_dir,
 
         # Save checkpoint
         _save_checkpoint(checkpoint_path, epoch, global_step, model,
-                        optimizer, scheduler, best_val_f1, steps_since_improvement)
+                        optimizer, scheduler, best_val_f1, steps_since_improvement,
+                        batch_step=batch_step)
         with open(history_path, "wb") as f:
             pickle.dump(history, f)
         if on_checkpoint:
@@ -778,11 +846,13 @@ def train_model(model, train_loader, val_loader, experiment_dir,
 
 
 def _save_checkpoint(path, epoch, global_step, model, optimizer, scheduler,
-                    best_val_f1, steps_since_improvement, loader_state=None):
+                    best_val_f1, steps_since_improvement, loader_state=None,
+                    batch_step=None):
     """Helper to save a training checkpoint."""
     data = {
         "epoch": epoch,
         "global_step": global_step,
+        "batch_step": global_step if batch_step is None else batch_step,
         "model_state_dict": model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
         "scheduler_state_dict": scheduler.state_dict(),
