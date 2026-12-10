@@ -581,8 +581,18 @@ def train_model(model, train_loader, val_loader, experiment_dir,
         best_val_f1 = ckpt["best_val_f1"]
         steps_since_improvement = ckpt.get("steps_since_improvement", 0)
         saved_epoch = ckpt["epoch"]
-        _steps_before_epoch = (saved_epoch - 1) * steps_per_epoch
-        _steps_completed_in_epoch = batch_step - _steps_before_epoch
+        if "epoch_batch" in ckpt:
+            # New format: explicit position within the epoch
+            _steps_completed_in_epoch = (
+                steps_per_epoch if ckpt.get("epoch_complete") else ckpt["epoch_batch"])
+        elif "loader_state" not in ckpt:
+            # Older format, end-of-epoch checkpoint (only mid-epoch ones carry loader_state).
+            # The batch-count arithmetic below is unreliable here because the loader's
+            # len() is an estimate, so treat it as a completed epoch.
+            _steps_completed_in_epoch = steps_per_epoch
+        else:
+            _steps_before_epoch = (saved_epoch - 1) * steps_per_epoch
+            _steps_completed_in_epoch = batch_step - _steps_before_epoch
         if _steps_completed_in_epoch >= steps_per_epoch:
             start_epoch = saved_epoch + 1
         else:
@@ -598,6 +608,14 @@ def train_model(model, train_loader, val_loader, experiment_dir,
         if os.path.exists(history_path):
             with open(history_path, "rb") as f:
                 history = pickle.load(f)
+            # Drop entries logged after this checkpoint (they will be recomputed)
+            _keep = [i for i, st in enumerate(history.get("step", [])) if st <= global_step]
+            _n_drop = len(history.get("step", [])) - len(_keep)
+            if _n_drop:
+                for _k in ("step", "train_loss", "val_loss", "val_f1", "val_precision", "val_recall"):
+                    if _k in history:
+                        history[_k] = [history[_k][i] for i in _keep]
+                print(f"  Dropped {_n_drop} history checkpoints logged after step {global_step}")
             print(f"  Restored training history "
                   f"({len(history['step'])} checkpoints, {len(history['epoch_step'])} epochs)")
         print(f"  Resumed at epoch {start_epoch}, global_step {global_step}, "
@@ -616,8 +634,10 @@ def train_model(model, train_loader, val_loader, experiment_dir,
 
         # On mid-epoch resume, process only the remaining portion of the epoch
         _remaining_steps = steps_per_epoch
+        _epoch_offset = 0  # batches of this epoch done before a mid-epoch resume
         if _resume_skip_steps > 0:
             _remaining_steps = steps_per_epoch - _resume_skip_steps
+            _epoch_offset = _resume_skip_steps
             _resume_skip_steps = 0  # Only the first epoch after resume is partial
 
         print(f"  Epoch {epoch}/{epochs} — {_remaining_steps} steps"
@@ -725,7 +745,8 @@ def train_model(model, train_loader, val_loader, experiment_dir,
                     _save_checkpoint(checkpoint_path, epoch, global_step, model,
                                     optimizer, scheduler, best_val_f1,
                                     steps_since_improvement, loader_state=_loader_st,
-                                    batch_step=batch_step)
+                                    batch_step=batch_step,
+                                    epoch_batch=_epoch_offset + step_in_epoch)
                     model.load_state_dict(torch.load(best_model_path, weights_only=True))
                     # Compute final train F1 on best model (using sampled loader)
                     print(f"    Computing train F1 on best model (epoch {best_epoch}, {_train_eval_label})...")
@@ -740,6 +761,14 @@ def train_model(model, train_loader, val_loader, experiment_dir,
                     with open(history_path, "wb") as f:
                         pickle.dump(history, f)
                     return model, history
+
+                # Save a resumable checkpoint so a killed job loses at most one interval
+                _loader_st = train_loader.get_state() if hasattr(train_loader, 'get_state') else None
+                _save_checkpoint(checkpoint_path, epoch, global_step, model,
+                                optimizer, scheduler, best_val_f1,
+                                steps_since_improvement, loader_state=_loader_st,
+                                batch_step=batch_step,
+                                epoch_batch=_epoch_offset + step_in_epoch)
 
                 running_loss = 0.0
                 running_steps = 0
@@ -776,9 +805,9 @@ def train_model(model, train_loader, val_loader, experiment_dir,
         _compute_train_f1 = (train_f1_every_n_epochs is not None
                              and epoch % train_f1_every_n_epochs == 0)
         if _compute_train_f1:
-            print(f"    Computing train F1...")
+            print(f"    Computing train F1 ({_train_eval_label})...")
             t_train_f1 = time.time()
-            train_f1, train_prec, train_rec, _, _, _ = evaluate(model, train_loader, device)
+            train_f1, train_prec, train_rec, _, _, _ = evaluate(model, _train_eval, device)
             print(f"    Train F1 took {_fmt_duration(time.time() - t_train_f1)}")
         else:
             train_f1 = None
@@ -819,7 +848,7 @@ def train_model(model, train_loader, val_loader, experiment_dir,
         # Save checkpoint
         _save_checkpoint(checkpoint_path, epoch, global_step, model,
                         optimizer, scheduler, best_val_f1, steps_since_improvement,
-                        batch_step=batch_step)
+                        batch_step=batch_step, epoch_complete=True)
         with open(history_path, "wb") as f:
             pickle.dump(history, f)
         if on_checkpoint:
@@ -847,12 +876,17 @@ def train_model(model, train_loader, val_loader, experiment_dir,
 
 def _save_checkpoint(path, epoch, global_step, model, optimizer, scheduler,
                     best_val_f1, steps_since_improvement, loader_state=None,
-                    batch_step=None):
-    """Helper to save a training checkpoint."""
+                    batch_step=None, epoch_batch=None, epoch_complete=False):
+    """Helper to save a training checkpoint.
+
+    epoch_batch: micro-batches completed in `epoch` (for mid-epoch resume).
+    epoch_complete: True for end-of-epoch checkpoints (resume starts at epoch + 1).
+    """
     data = {
         "epoch": epoch,
         "global_step": global_step,
         "batch_step": global_step if batch_step is None else batch_step,
+        "epoch_complete": epoch_complete,
         "model_state_dict": model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
         "scheduler_state_dict": scheduler.state_dict(),
@@ -861,4 +895,9 @@ def _save_checkpoint(path, epoch, global_step, model, optimizer, scheduler,
     }
     if loader_state is not None:
         data["loader_state"] = loader_state
-    torch.save(data, path)
+    if epoch_batch is not None or epoch_complete:
+        data["epoch_batch"] = epoch_batch if epoch_batch is not None else 0
+    # Write atomically so a job killed mid-save doesn't corrupt the checkpoint
+    tmp_path = f"{path}.tmp"
+    torch.save(data, tmp_path)
+    os.replace(tmp_path, path)
