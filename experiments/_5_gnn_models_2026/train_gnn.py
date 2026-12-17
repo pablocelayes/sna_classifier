@@ -48,7 +48,8 @@ import matplotlib.pyplot as plt
 import networkx as nx
 import numpy as np
 import torch
-from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
+from sklearn.metrics import (accuracy_score, average_precision_score, f1_score,
+                             precision_recall_curve, precision_score, recall_score)
 from torch_geometric.data import Batch, Data
 
 warnings.filterwarnings("ignore")
@@ -123,13 +124,26 @@ def parse_args():
                    help="Users per chunk for on-the-fly sample generation.")
     g.add_argument("--dropout", type=float, default=0.1)
     g.add_argument("--drop-edge-rate", type=float, default=0.1)
-    g.add_argument("--log-every-n-steps", type=int, default=2000,
+    g.add_argument("--log-every-n-steps", type=int, default=4000,
                    help="Checkpoint every N steps (optimizer steps, or micro-batches with "
                         "--no-count-optimizer-steps).")
     g.add_argument("--train-f1-every-n-epochs", type=none_or_int, default=1)
-    g.add_argument("--patience-steps", type=none_or_int, default=30_000,
-                   help="Early stopping in steps without val F1 improvement ('none' = disabled). "
-                        "Same unit as --log-every-n-steps.")
+    g.add_argument("--patience-steps", type=none_or_int, default=15_000,
+                   help="Early stopping in steps without improvement of --selection-metric "
+                        "('none' = disabled). Same unit as --log-every-n-steps. Rounded up to "
+                        "whole checkpoints (15000 / 4000 -> 4 checkpoints, ~1 epoch).")
+    g.add_argument("--selection-metric", choices=["ap", "best_f1", "f1", "val_loss"], default="ap",
+                   help="Validation metric for picking the best model and early stopping: "
+                        "'ap' = average precision (PR-AUC), 'best_f1' = F1 at the best threshold, "
+                        "'f1' = F1 at argmax (legacy), 'val_loss'. 'ap'/'best_f1' ignore output-bias drift.")
+    g.add_argument("--min-delta", type=float, default=0.005,
+                   help="Minimum improvement of --selection-metric that counts (resets patience, "
+                        "replaces the best model).")
+    g.add_argument("--patience-after-warmup", action=argparse.BooleanOptionalAction, default=True,
+                   help="Don't count checkpoints during the LR warmup against patience.")
+    g.add_argument("--ema-decay", type=none_or_float, default=0.999,
+                   help="Evaluate/select/save an exponential moving average of the weights, "
+                        "updated every optimizer step ('none' = use raw weights).")
     g.add_argument("--lr-schedule", choices=["linear", "cosine"], default="linear",
                    help="Decay after warmup (per-step scheduler only). Overridden by the "
                         "hparams file's 'lr_schedule' if present.")
@@ -143,7 +157,8 @@ def parse_args():
     g.add_argument("--mixed-precision", action=argparse.BooleanOptionalAction, default=False)
     g.add_argument("--target-pos-rate", type=none_or_float, default=0.10,
                    help="Oversample positives in train loader to this rate ('none' = disabled).")
-    g.add_argument("--max-val-samples", type=none_or_int, default=25_000)
+    g.add_argument("--max-val-samples", type=none_or_int, default=100_000,
+                   help="Fixed validation sample, at the natural positive rate ('none' = all).")
     g.add_argument("--max-train-eval-samples", type=none_or_int, default=25_000)
     g.add_argument("--finetune-lr-factor", type=float, default=0.05)
     g.add_argument("--finetune-wd-factor", type=float, default=0.2)
@@ -199,6 +214,7 @@ def reset_training_artifacts(experiment_dir):
     deleted = []
     for fname in [
         "best_retweet_gnn_general.pt",
+        "best_model_threshold.json",
         "training.log",
         "training_history.json",
         "training_history.pkl",
@@ -1036,6 +1052,10 @@ def start_mlflow(args, n_train_users, lr, wd, warmup):
         "lr_schedule": args.lr_schedule,
         "scheduler_mode": args.scheduler_mode,
         "count_optimizer_steps": args.count_optimizer_steps,
+        "selection_metric": args.selection_metric,
+        "min_delta": args.min_delta,
+        "patience_after_warmup": args.patience_after_warmup,
+        "ema_decay": args.ema_decay or "off",
         "train_f1_every_n_epochs": args.train_f1_every_n_epochs or "disabled",
         "max_val_samples": args.max_val_samples or "all",
         "max_train_eval_samples": args.max_train_eval_samples or "all",
@@ -1064,10 +1084,16 @@ def make_checkpoint_callback(mlflow_mod):
                 metrics["checkpoint/train_loss"] = history["train_loss"][i]
                 metrics["checkpoint/val_loss"] = history["val_loss"][i]
                 metrics["checkpoint/val_f1"] = history["val_f1"][i]
+                for k in ("val_ap", "val_best_f1", "val_best_threshold"):
+                    if len(history.get(k, [])) == len(history["step"]):
+                        metrics[f"checkpoint/{k}"] = history[k][i]
             if is_epoch_end and history["epoch_step"]:
                 i = len(history["epoch_step"]) - 1
                 metrics["epoch/val_loss"] = history["epoch_val_loss"][i]
                 metrics["epoch/val_f1"] = history["epoch_val_f1"][i]
+                for k in ("val_ap", "val_best_f1", "val_best_threshold"):
+                    if len(history.get(f"epoch_{k}", [])) == len(history["epoch_step"]):
+                        metrics[f"epoch/{k}"] = history[f"epoch_{k}"][i]
                 tf1 = history.get("epoch_train_f1", [])
                 if i < len(tf1) and tf1[i] is not None:
                     metrics["epoch/train_f1"] = tf1[i]
@@ -1083,7 +1109,7 @@ def make_checkpoint_callback(mlflow_mod):
 # Evaluation / reporting
 # =============================================================================
 def _evaluate_loader(model, loader, criterion, device, name):
-    preds, labels, loss, n = [], [], 0.0, 0
+    preds, labels, probs, loss, n = [], [], [], 0.0, 0
     t0 = time.time()
     with torch.no_grad():
         for batch in loader:
@@ -1092,14 +1118,23 @@ def _evaluate_loader(model, loader, criterion, device, name):
             loss += criterion(out, batch.y).item()
             n += 1
             preds.extend(out.argmax(dim=1).cpu().tolist())
+            probs.extend(torch.softmax(out.float(), dim=1)[:, 1].cpu().tolist())
             labels.extend(batch.y.cpu().tolist())
     el = time.time() - t0
+    if sum(labels) > 0:
+        prec, rec, thr = precision_recall_curve(labels, probs)
+        f1s = 2 * prec[:-1] * rec[:-1] / np.clip(prec[:-1] + rec[:-1], 1e-12, None)
+        j = int(np.argmax(f1s))
+        extra = (f" | AP: {average_precision_score(labels, probs):.4f} | "
+                 f"F1@thr: {f1s[j]:.4f} (thr={thr[j]:.3f})")
+    else:
+        extra = ""
     print(f"  {name:<5} — Loss: {loss / max(n, 1):.4f} | "
           f"Acc: {accuracy_score(labels, preds):.4f} | "
           f"F1: {f1_score(labels, preds):.4f} | "
           f"P: {precision_score(labels, preds, zero_division=0):.4f} | "
           f"R: {recall_score(labels, preds, zero_division=0):.4f} | "
-          f"samples: {len(labels)} | took {int(el) // 60}m {int(el) % 60:02d}s")
+          f"samples: {len(labels)} | took {int(el) // 60}m {int(el) % 60:02d}s{extra}")
 
 
 def initial_evaluation(model, val_loader, train_eval_loader, class_weights, device):
@@ -1127,8 +1162,9 @@ def print_resume_progress(args):
                       map_location="cpu", weights_only=False)
     print(f"  Checkpoint epoch:  {ckpt.get('epoch', '?')}")
     print(f"  Global step:       {ckpt.get('global_step', '?')}")
-    if ckpt.get("best_val_f1") is not None:
-        print(f"  Best val F1:       {ckpt['best_val_f1']:.4f}")
+    _best = ckpt.get("best_score", ckpt.get("best_val_f1"))
+    if _best is not None:
+        print(f"  Best {ckpt.get('selection_metric', 'f1'):<13s}{_best:.4f}")
     if ckpt.get("steps_since_improvement") is not None:
         print(f"  No improvement:    {ckpt['steps_since_improvement']}"
               + (f"/{args.patience}" if args.patience else ""))
@@ -1175,6 +1211,10 @@ def finalize(args, history, mlflow_mod):
             summary["best_checkpoint_val_f1"] = max(history["val_f1"])
         if history.get("epoch_val_f1"):
             summary["best_epoch_val_f1"] = max(history["epoch_val_f1"])
+        if history.get("val_ap"):
+            summary["best_checkpoint_val_ap"] = max(history["val_ap"])
+        if history.get("val_best_f1"):
+            summary["best_checkpoint_val_f1_at_threshold"] = max(history["val_best_f1"])
         tf1 = [v for v in history.get("epoch_train_f1", []) if v is not None]
         if tf1:
             summary["best_epoch_train_f1"] = max(tf1)
@@ -1188,6 +1228,11 @@ def finalize(args, history, mlflow_mod):
                 print(f"  {k}: {v:.4f}")
 
     best_model_path = os.path.join(args.experiment_dir, "best_retweet_gnn_general.pt")
+    threshold_path = os.path.join(args.experiment_dir, "best_model_threshold.json")
+    if os.path.exists(threshold_path):
+        mlflow_mod.log_artifact(threshold_path, artifact_path="model")
+        with open(threshold_path) as f:
+            print(f"Best model decision threshold: {json.load(f)['threshold']:.4f} ({threshold_path})")
     if os.path.exists(best_model_path):
         mlflow_mod.log_artifact(best_model_path, artifact_path="model")
         print(f"Best model: {best_model_path}")
@@ -1214,7 +1259,13 @@ def finalize(args, history, mlflow_mod):
 
         ax = axes[1]
         if history.get("step"):
-            ax.plot(history["step"], history["val_f1"], "r-", alpha=0.6, label="Val F1 (checkpoint)")
+            ax.plot(history["step"], history["val_f1"], "r-", alpha=0.6, label="Val F1 @0.5 (checkpoint)")
+            n = len(history["step"])
+            if len(history.get("val_ap", [])) == n:
+                ax.plot(history["step"], history["val_ap"], "g-", alpha=0.8, label="Val AP (checkpoint)")
+            if len(history.get("val_best_f1", [])) == n:
+                ax.plot(history["step"], history["val_best_f1"], "m-", alpha=0.8,
+                        label="Val F1 @best threshold (checkpoint)")
         if history.get("epoch_step"):
             tf1 = history.get("epoch_train_f1", [])
             if tf1 and len(tf1) == len(history["epoch_step"]):
@@ -1331,6 +1382,10 @@ def main():
                 lr_schedule=args.lr_schedule,
                 scheduler_mode=args.scheduler_mode,
                 count_optimizer_steps=args.count_optimizer_steps,
+                selection_metric=args.selection_metric,
+                min_delta=args.min_delta,
+                patience_start_step="warmup" if args.patience_after_warmup else 0,
+                ema_decay=args.ema_decay,
             )
         finalize(args, history, mlflow_mod)
         status = "FINISHED"

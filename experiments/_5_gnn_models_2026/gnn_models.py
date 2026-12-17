@@ -10,6 +10,8 @@ Contains:
 - train_model: unified training loop with configurable early stopping and LR warmup
 """
 import os
+import json
+import contextlib
 import time
 import gc
 import pickle
@@ -21,7 +23,8 @@ import pyarrow.parquet as pq
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from sklearn.metrics import f1_score, precision_score, recall_score
+from sklearn.metrics import (f1_score, precision_score, recall_score,
+                             average_precision_score, precision_recall_curve)
 from sklearn.utils.class_weight import compute_class_weight
 from torch_geometric.data import Data, Dataset, Batch
 from torch_geometric.loader import DataLoader
@@ -402,6 +405,96 @@ def _fmt_duration(seconds):
     return f"{seconds:.1f}s"
 
 
+@torch.no_grad()
+def evaluate_scores(model, loader, device, class_weights=None, epoch=None):
+    """Single-pass evaluation with threshold-free metrics.
+
+    Returns a dict with:
+      f1, precision, recall   — at the default decision rule (argmax = P(pos) > 0.5)
+      loss                    — combined_loss average (None unless class_weights and epoch given)
+      ap                      — average precision (PR-AUC); depends only on the ranking
+      best_f1, best_threshold, best_precision, best_recall
+                              — F1 at the P(pos) threshold that maximises it on this set
+      n, n_pos                — sample counts
+    AP and best_f1 are unaffected by a uniform shift of the model's output bias, which is
+    what chunk-ordered training causes between checkpoints.
+    """
+    model.eval()
+    all_probs, all_labels = [], []
+    total_loss, n_batches = 0.0, 0
+    compute_loss = class_weights is not None and epoch is not None
+    for batch in loader:
+        batch = batch.to(device)
+        logits = model(batch)
+        all_probs.append(torch.softmax(logits.float(), dim=-1)[:, 1].cpu())
+        all_labels.append(batch.y.cpu())
+        n_batches += 1
+        if compute_loss:
+            total_loss += combined_loss(logits, batch.y.float(), class_weights, epoch).item()
+    probs = torch.cat(all_probs).numpy()
+    labels = torch.cat(all_labels).numpy().astype(int)
+    preds = (probs > 0.5).astype(int)
+    res = {
+        "f1": f1_score(labels, preds, zero_division=0),
+        "precision": precision_score(labels, preds, zero_division=0),
+        "recall": recall_score(labels, preds, zero_division=0),
+        "loss": total_loss / max(n_batches, 1) if compute_loss else None,
+        "n": int(len(labels)), "n_pos": int(labels.sum()),
+    }
+    if res["n_pos"] > 0:
+        res["ap"] = float(average_precision_score(labels, probs))
+        prec, rec, thr = precision_recall_curve(labels, probs)
+        # precision/recall have one more entry than thresholds; drop the final (rec=0) point
+        f1s = 2 * prec[:-1] * rec[:-1] / np.clip(prec[:-1] + rec[:-1], 1e-12, None)
+        i = int(np.argmax(f1s))
+        res.update(best_f1=float(f1s[i]), best_threshold=float(thr[i]),
+                   best_precision=float(prec[i]), best_recall=float(rec[i]))
+    else:
+        res.update(ap=0.0, best_f1=0.0, best_threshold=0.5, best_precision=0.0, best_recall=0.0)
+    return res
+
+
+class _EMA:
+    """Exponential moving average of a model's weights (floating-point tensors only)."""
+
+    def __init__(self, model, decay):
+        self.decay = decay
+        self.shadow = {k: v.detach().clone() for k, v in model.state_dict().items()}
+
+    @torch.no_grad()
+    def update(self, model):
+        for k, v in model.state_dict().items():
+            if v.dtype.is_floating_point:
+                self.shadow[k].mul_(self.decay).add_(v.detach(), alpha=1.0 - self.decay)
+            else:
+                self.shadow[k].copy_(v)
+
+    def state_dict(self):
+        return self.shadow
+
+    def load_state_dict(self, state):
+        for k, v in state.items():
+            if k in self.shadow:
+                self.shadow[k].copy_(v)
+
+
+@contextlib.contextmanager
+def _weights_swapped(model, state):
+    """Temporarily load `state` into model (no-op if state is None)."""
+    if state is None:
+        yield
+        return
+    backup = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    model.load_state_dict(state)
+    try:
+        yield
+    finally:
+        model.load_state_dict(backup)
+
+
+_SELECTION_METRICS = {"f1": "f1", "ap": "ap", "best_f1": "best_f1", "val_loss": "loss"}
+
+
 def train_model(model, train_loader, val_loader, experiment_dir,
                 class_weights, epochs=50, lr=1e-2, device="cuda",
                 log_every_n_steps=100, patience=15, lr_warmup_epochs=0,
@@ -410,7 +503,9 @@ def train_model(model, train_loader, val_loader, experiment_dir,
                 train_eval_loader=None,
                 on_checkpoint=None,
                 lr_schedule="linear", scheduler_mode="step",
-                count_optimizer_steps=True):
+                count_optimizer_steps=True,
+                selection_metric="f1", min_delta=0.0, patience_start_step=0,
+                ema_decay=None):
     """Unified training loop with checkpointing and configurable settings.
 
     Args:
@@ -425,9 +520,9 @@ def train_model(model, train_loader, val_loader, experiment_dir,
         device: torch device string.
         log_every_n_steps: how often to log checkpoint metrics.
         patience: early stopping — stop after this many checkpoints without
-            val F1 improvement. None disables early stopping.
-        lr_warmup_epochs: number of epochs for linear LR warmup (0.1x → 1x).
-            0 means no warmup (plain cosine decay).
+            improvement of selection_metric. None disables early stopping.
+        lr_warmup_epochs: number of epochs for linear LR warmup.
+            0 means no warmup.
         weight_decay: L2 regularization strength for AdamW.
         resume: whether to resume from a previous checkpoint.
         gradient_accumulation_steps: if not None and > 1, accumulate gradients
@@ -454,6 +549,23 @@ def train_model(model, train_loader, val_loader, experiment_dir,
             log_every_n_steps and patience are counted in optimizer steps
             (one per gradient_accumulation_steps micro-batches). If False
             (legacy), they are counted in micro-batches.
+        selection_metric: validation metric used to pick the best model and for
+            early stopping: "f1" (default, legacy: F1 at the argmax decision),
+            "ap" (average precision / PR-AUC), "best_f1" (F1 at the best
+            threshold) or "val_loss" (lower is better). "ap" and "best_f1" ignore
+            uniform shifts of the output bias.
+        min_delta: an improvement must exceed this to count (reset patience and
+            replace the best model). 0 = any improvement (legacy).
+        patience_start_step: checkpoints at or before this global step never
+            count against patience (the best model is still tracked). An int, or
+            "warmup" for the end of the LR warmup. 0 = count from the start (legacy).
+        ema_decay: if set (e.g. 0.999), keep an exponential moving average of the
+            weights, updated after every optimizer step, and evaluate / select /
+            save the EMA weights instead of the raw ones. None = disabled (legacy).
+
+    Every validation pass also logs AP and the F1 at the best threshold. When a
+    new best model is saved, its best threshold is written to
+    best_model_threshold.json next to it.
 
     Returns:
         (model, history) — model loaded with best weights, and full training history dict.
@@ -463,6 +575,7 @@ def train_model(model, train_loader, val_loader, experiment_dir,
 
     checkpoint_path = f"{experiment_dir}/training_checkpoint.pt"
     best_model_path = f"{experiment_dir}/best_retweet_gnn_general.pt"
+    best_threshold_path = f"{experiment_dir}/best_model_threshold.json"
     history_path = f"{experiment_dir}/training_history.pkl"
 
     optimizer = torch.optim.AdamW(
@@ -474,6 +587,16 @@ def train_model(model, train_loader, val_loader, experiment_dir,
         raise ValueError(f"scheduler_mode must be 'step' or 'epoch', got {scheduler_mode!r}")
     if lr_schedule not in ("linear", "cosine"):
         raise ValueError(f"lr_schedule must be 'linear' or 'cosine', got {lr_schedule!r}")
+    if selection_metric not in _SELECTION_METRICS:
+        raise ValueError(f"selection_metric must be one of {list(_SELECTION_METRICS)}, "
+                         f"got {selection_metric!r}")
+    _sel_key = _SELECTION_METRICS[selection_metric]
+    _higher_is_better = selection_metric != "val_loss"
+
+    def _improved(score, best):
+        if best is None:
+            return True
+        return score > best + min_delta if _higher_is_better else score < best - min_delta
 
     _use_grad_accum = (gradient_accumulation_steps is not None and gradient_accumulation_steps > 1)
     _accum = gradient_accumulation_steps if _use_grad_accum else 1
@@ -485,6 +608,11 @@ def train_model(model, train_loader, val_loader, experiment_dir,
     # Unit used for global_step / log_every_n_steps / patience
     _step_unit = "optimizer steps" if count_optimizer_steps else "micro-batches"
     _unit_steps_per_epoch = opt_steps_per_epoch if count_optimizer_steps else steps_per_epoch
+
+    if patience_start_step == "warmup":
+        _patience_start = _unit_steps_per_epoch * lr_warmup_epochs
+    else:
+        _patience_start = int(patience_start_step or 0)
 
     if scheduler_mode == "step":
         # Same as the 3.2b Optuna notebook: LambdaLR stepped per optimizer step.
@@ -515,6 +643,12 @@ def train_model(model, train_loader, val_loader, experiment_dir,
     else:
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
 
+    ema = _EMA(model, ema_decay) if ema_decay else None
+
+    def _eval_state():
+        # Weights to evaluate/select/save: the EMA copy when enabled, else the live model
+        return ema.state_dict() if ema is not None else None
+
     n_train = train_loader.total_samples if hasattr(train_loader, 'total_samples') else '?'
     n_val = val_loader.total_samples if hasattr(val_loader, 'total_samples') else '?'
     print(f"Training on {device} | {n_train} train / {n_val} val samples")
@@ -523,6 +657,9 @@ def train_model(model, train_loader, val_loader, experiment_dir,
           f"Total {_step_unit}: {_unit_steps_per_epoch * epochs}")
     print(f"Logging every {log_every_n_steps} {_step_unit} | patience: {patience} checkpoints "
           f"(= {patience * log_every_n_steps if patience else 'disabled'} {_step_unit})")
+    print(f"Model selection: {selection_metric} ({'higher' if _higher_is_better else 'lower'} is better) "
+          f"| min_delta: {min_delta} | patience counted after step {_patience_start} "
+          f"| EMA weights: {ema_decay if ema_decay else 'off'}")
     if scheduler_mode == "step":
         print(f"LR schedule: per-step, warmup {lr_warmup_epochs} epochs "
               f"({_warmup_opt_steps} optimizer steps, from 0) → {lr_schedule} decay "
@@ -549,7 +686,7 @@ def train_model(model, train_loader, val_loader, experiment_dir,
     n_train_eval = _train_eval.total_samples if hasattr(_train_eval, 'total_samples') else '?'
     print(f"Train-eval loader ({_train_eval_label}): {n_train_eval} samples")
 
-    best_val_f1 = 0
+    best_score = None
     best_epoch = 0
     global_step = 0   # in _step_unit (optimizer steps or micro-batches)
     batch_step = 0    # always micro-batches (used for mid-epoch resume)
@@ -559,14 +696,34 @@ def train_model(model, train_loader, val_loader, experiment_dir,
     steps_since_improvement = 0
     _resume_skip_steps = 0
 
-    history = {
-        "step": [], "train_loss": [], "val_loss": [], "val_f1": [],
-        "val_precision": [], "val_recall": [],
-        "epoch_step": [], "epoch_train_loss": [], "epoch_train_f1": [],
-        "epoch_train_precision": [], "epoch_train_recall": [],
-        "epoch_val_f1": [], "epoch_val_loss": [],
-        "epoch_val_precision": [], "epoch_val_recall": [],
-    }
+    _STEP_KEYS = ("step", "train_loss", "val_loss", "val_f1", "val_precision", "val_recall",
+                  "val_ap", "val_best_f1", "val_best_threshold")
+    _EPOCH_KEYS = ("epoch_step", "epoch_train_loss", "epoch_train_f1",
+                   "epoch_train_precision", "epoch_train_recall",
+                   "epoch_val_f1", "epoch_val_loss", "epoch_val_precision", "epoch_val_recall",
+                   "epoch_val_ap", "epoch_val_best_f1", "epoch_val_best_threshold")
+    history = {k: [] for k in _STEP_KEYS + _EPOCH_KEYS}
+
+    def _fmt_best():
+        return "n/a" if best_score is None else f"{best_score:.4f}"
+
+    def _save_best(res, epoch_):
+        # Persist the selected weights and the decision threshold that goes with them
+        torch.save(_eval_state() if ema is not None else model.state_dict(), best_model_path)
+        with open(best_threshold_path, "w") as f:
+            json.dump({"threshold": res["best_threshold"], "f1_at_threshold": res["best_f1"],
+                       "precision_at_threshold": res["best_precision"],
+                       "recall_at_threshold": res["best_recall"], "ap": res["ap"],
+                       "f1_at_0.5": res["f1"], "selection_metric": selection_metric,
+                       "score": best_score, "global_step": global_step, "epoch": epoch_,
+                       "ema_decay": ema_decay, "val_samples": res["n"], "val_positives": res["n_pos"]},
+                      f, indent=2)
+
+    def _checkpoint(epoch_, **kw):
+        _save_checkpoint(checkpoint_path, epoch_, global_step, model, optimizer, scheduler,
+                         best_score, steps_since_improvement, batch_step=batch_step,
+                         selection_metric=selection_metric, best_epoch=best_epoch,
+                         ema_state=ema.state_dict() if ema is not None else None, **kw)
 
     # Resume from checkpoint if available
     if resume and os.path.exists(checkpoint_path):
@@ -578,8 +735,20 @@ def train_model(model, train_loader, val_loader, experiment_dir,
         global_step = ckpt["global_step"]
         # Older checkpoints have no batch_step: global_step was in micro-batches then
         batch_step = ckpt.get("batch_step", global_step)
-        best_val_f1 = ckpt["best_val_f1"]
+        best_score = ckpt.get("best_score", ckpt.get("best_val_f1"))
+        best_epoch = ckpt.get("best_epoch", 0)
         steps_since_improvement = ckpt.get("steps_since_improvement", 0)
+        _ckpt_metric = ckpt.get("selection_metric", "f1")
+        if _ckpt_metric != selection_metric:
+            print(f"  WARNING: checkpoint selected on {_ckpt_metric!r}, now {selection_metric!r} — "
+                  f"resetting best score and patience counter.")
+            best_score, steps_since_improvement = None, 0
+        if ema is not None:
+            if ckpt.get("ema_state_dict") is not None:
+                ema.load_state_dict(ckpt["ema_state_dict"])
+            else:
+                ema = _EMA(model, ema_decay)  # start the average from the resumed weights
+                print("  (checkpoint has no EMA state — EMA restarted from resumed weights)")
         saved_epoch = ckpt["epoch"]
         if "epoch_batch" in ckpt:
             # New format: explicit position within the epoch
@@ -608,18 +777,20 @@ def train_model(model, train_loader, val_loader, experiment_dir,
         if os.path.exists(history_path):
             with open(history_path, "rb") as f:
                 history = pickle.load(f)
+            for _k in _STEP_KEYS + _EPOCH_KEYS:
+                history.setdefault(_k, [])
             # Drop entries logged after this checkpoint (they will be recomputed)
             _keep = [i for i, st in enumerate(history.get("step", [])) if st <= global_step]
             _n_drop = len(history.get("step", [])) - len(_keep)
             if _n_drop:
-                for _k in ("step", "train_loss", "val_loss", "val_f1", "val_precision", "val_recall"):
-                    if _k in history:
+                for _k in _STEP_KEYS:
+                    if len(history[_k]) == len(history["step"]):
                         history[_k] = [history[_k][i] for i in _keep]
                 print(f"  Dropped {_n_drop} history checkpoints logged after step {global_step}")
             print(f"  Restored training history "
                   f"({len(history['step'])} checkpoints, {len(history['epoch_step'])} epochs)")
         print(f"  Resumed at epoch {start_epoch}, global_step {global_step}, "
-              f"best_val_f1 {best_val_f1:.4f}")
+              f"best {selection_metric} {_fmt_best()}")
         # Older checkpoints have no early_stopped flag: infer it from the patience counter
         if ckpt.get("early_stopped") or (patience and steps_since_improvement >= patience):
             print(f"  Checkpoint already early-stopped ({steps_since_improvement} checkpoints "
@@ -627,6 +798,29 @@ def train_model(model, train_loader, val_loader, experiment_dir,
             start_epoch = epochs + 1  # skip the training loop; go straight to the final evaluation
     elif resume:
         print(f"  No checkpoint found at {checkpoint_path}, starting from scratch.")
+
+    def _finish(reason_msg):
+        print(reason_msg)
+        if os.path.exists(best_model_path):
+            model.load_state_dict(torch.load(best_model_path, weights_only=True))
+        # Compute final train F1 on best model (using sampled loader)
+        print(f"    Computing train F1 on best model (epoch {best_epoch}, {_train_eval_label})...")
+        t_train_f1 = time.time()
+        final_train_f1, final_train_prec, final_train_rec, _, _, _ = evaluate(model, _train_eval, device)
+        print(f"    Train F1 took {_fmt_duration(time.time() - t_train_f1)}")
+        print(f"    Best model train F1: {final_train_f1:.4f} (P={final_train_prec:.4f} R={final_train_rec:.4f})")
+        history["final_train_f1"] = final_train_f1
+        history["final_train_precision"] = final_train_prec
+        history["final_train_recall"] = final_train_rec
+        history["best_epoch"] = best_epoch
+        history["selection_metric"] = selection_metric
+        history["best_score"] = best_score
+        if os.path.exists(best_threshold_path):
+            with open(best_threshold_path) as f:
+                history["best_threshold"] = json.load(f)["threshold"]
+        with open(history_path, "wb") as f:
+            pickle.dump(history, f)
+        return model, history
 
     _last_checkpoint_time = time.time()
 
@@ -679,6 +873,8 @@ def train_model(model, train_loader, val_loader, experiment_dir,
                 optimizer.zero_grad()
                 if scheduler_mode == "step":
                     scheduler.step()
+                if ema is not None:
+                    ema.update(model)
 
             loss_item = loss.item()
             batch_step += 1
@@ -705,34 +901,42 @@ def train_model(model, train_loader, val_loader, experiment_dir,
                       f"(epoch {epoch}/{epochs}, micro-batch {step_in_epoch}/{_remaining_steps}) ---")
                 _steps_elapsed = time.time() - _last_checkpoint_time
                 print(f"    ⏱ Time since last checkpoint: {_fmt_duration(_steps_elapsed)}")
-                print(f"    Computing val F1 + val loss (single pass)...")
+                print(f"    Computing val F1 + val loss (single pass"
+                      f"{', EMA weights' if ema is not None else ''})...")
                 t_val = time.time()
-                val_f1, val_prec, val_rec, _, _, val_loss = evaluate(
-                    model, val_loader, device,
-                    class_weights=class_weights, epoch=epoch)
+                with _weights_swapped(model, _eval_state()):
+                    res = evaluate_scores(model, val_loader, device,
+                                          class_weights=class_weights, epoch=epoch)
                 print(f"    Val eval took {_fmt_duration(time.time() - t_val)}")
                 gate_val = torch.sigmoid(model.gate_param).item()
 
-                if val_f1 > best_val_f1:
-                    best_val_f1 = val_f1
+                score = res[_sel_key]
+                _counting = global_step > _patience_start
+                if _improved(score, best_score):
+                    best_score = score
                     best_epoch = epoch
                     steps_since_improvement = 0
-                    torch.save(model.state_dict(), best_model_path)
-                else:
+                    _save_best(res, epoch)
+                elif _counting:
                     steps_since_improvement += 1
 
-                print(f"    Loss: {avg_loss:.4f} | Val Loss: {val_loss:.4f} | "
-                      f"Val F1: {val_f1:.4f} (P={val_prec:.4f} R={val_rec:.4f}) | "
-                      f"Best: {best_val_f1:.4f} | "
+                print(f"    Loss: {avg_loss:.4f} | Val Loss: {res['loss']:.4f} | "
+                      f"Val F1: {res['f1']:.4f} (P={res['precision']:.4f} R={res['recall']:.4f}) | "
+                      f"AP: {res['ap']:.4f} | F1@thr: {res['best_f1']:.4f} (thr={res['best_threshold']:.3f}) | "
+                      f"Best {selection_metric}: {_fmt_best()} | "
                       f"Gate: {gate_val:.4f} | "
-                      f"No improvement: {steps_since_improvement}/{patience}")
+                      f"No improvement: {steps_since_improvement}/{patience}"
+                      + ("" if _counting else " (warmup — not counted)"))
 
                 history["step"].append(global_step)
                 history["train_loss"].append(avg_loss)
-                history["val_loss"].append(val_loss)
-                history["val_f1"].append(val_f1)
-                history["val_precision"].append(val_prec)
-                history["val_recall"].append(val_rec)
+                history["val_loss"].append(res["loss"])
+                history["val_f1"].append(res["f1"])
+                history["val_precision"].append(res["precision"])
+                history["val_recall"].append(res["recall"])
+                history["val_ap"].append(res["ap"])
+                history["val_best_f1"].append(res["best_f1"])
+                history["val_best_threshold"].append(res["best_threshold"])
 
                 # Save history after each checkpoint (not just end-of-epoch)
                 with open(history_path, "wb") as f:
@@ -740,41 +944,18 @@ def train_model(model, train_loader, val_loader, experiment_dir,
                 if on_checkpoint:
                     on_checkpoint(history, global_step, is_epoch_end=False)
 
+                _loader_st = train_loader.get_state() if hasattr(train_loader, 'get_state') else None
+
                 # Early stopping
                 if patience and steps_since_improvement >= patience:
-                    print(f"\n  Early stopping: no val F1 improvement for {patience} "
-                          f"consecutive checkpoints. Best val F1: {best_val_f1:.4f}")
-                    with open(history_path, "wb") as f:
-                        pickle.dump(history, f)
-                    _loader_st = train_loader.get_state() if hasattr(train_loader, 'get_state') else None
-                    _save_checkpoint(checkpoint_path, epoch, global_step, model,
-                                    optimizer, scheduler, best_val_f1,
-                                    steps_since_improvement, loader_state=_loader_st,
-                                    batch_step=batch_step,
-                                    epoch_batch=_epoch_offset + step_in_epoch,
-                                    early_stopped=True)
-                    model.load_state_dict(torch.load(best_model_path, weights_only=True))
-                    # Compute final train F1 on best model (using sampled loader)
-                    print(f"    Computing train F1 on best model (epoch {best_epoch}, {_train_eval_label})...")
-                    t_train_f1 = time.time()
-                    final_train_f1, final_train_prec, final_train_rec, _, _, _ = evaluate(model, _train_eval, device)
-                    print(f"    Train F1 took {_fmt_duration(time.time() - t_train_f1)}")
-                    print(f"    Best model train F1: {final_train_f1:.4f} (P={final_train_prec:.4f} R={final_train_rec:.4f})")
-                    history["final_train_f1"] = final_train_f1
-                    history["final_train_precision"] = final_train_prec
-                    history["final_train_recall"] = final_train_rec
-                    history["best_epoch"] = best_epoch
-                    with open(history_path, "wb") as f:
-                        pickle.dump(history, f)
-                    return model, history
+                    _checkpoint(epoch, loader_state=_loader_st,
+                                epoch_batch=_epoch_offset + step_in_epoch, early_stopped=True)
+                    return _finish(
+                        f"\n  Early stopping: no {selection_metric} improvement for {patience} "
+                        f"consecutive checkpoints. Best {selection_metric}: {_fmt_best()}")
 
                 # Save a resumable checkpoint so a killed job loses at most one interval
-                _loader_st = train_loader.get_state() if hasattr(train_loader, 'get_state') else None
-                _save_checkpoint(checkpoint_path, epoch, global_step, model,
-                                optimizer, scheduler, best_val_f1,
-                                steps_since_improvement, loader_state=_loader_st,
-                                batch_step=batch_step,
-                                epoch_batch=_epoch_offset + step_in_epoch)
+                _checkpoint(epoch, loader_state=_loader_st, epoch_batch=_epoch_offset + step_in_epoch)
 
                 running_loss = 0.0
                 running_steps = 0
@@ -792,6 +973,8 @@ def train_model(model, train_loader, val_loader, experiment_dir,
             optimizer.zero_grad()
             if scheduler_mode == "step":
                 scheduler.step()
+            if ema is not None:
+                ema.update(model)
             if count_optimizer_steps:
                 global_step += 1
 
@@ -804,90 +987,77 @@ def train_model(model, train_loader, val_loader, experiment_dir,
 
         epoch_train_loss = epoch_loss_sum / max(epoch_loss_batches, 1)
 
-        # End-of-epoch evaluation
+        # End-of-epoch evaluation (on the same weights that are selected/saved)
         print(f"\n  === End of epoch {epoch}/{epochs} ===")
         _epoch_elapsed = time.time() - _last_checkpoint_time
         print(f"    ⏱ Time since last checkpoint: {_fmt_duration(_epoch_elapsed)}")
         _compute_train_f1 = (train_f1_every_n_epochs is not None
                              and epoch % train_f1_every_n_epochs == 0)
-        if _compute_train_f1:
-            print(f"    Computing train F1 ({_train_eval_label})...")
-            t_train_f1 = time.time()
-            train_f1, train_prec, train_rec, _, _, _ = evaluate(model, _train_eval, device)
-            print(f"    Train F1 took {_fmt_duration(time.time() - t_train_f1)}")
-        else:
-            train_f1 = None
-            train_prec = None
-            train_rec = None
+        with _weights_swapped(model, _eval_state()):
+            if _compute_train_f1:
+                print(f"    Computing train F1 ({_train_eval_label})...")
+                t_train_f1 = time.time()
+                train_f1, train_prec, train_rec, _, _, _ = evaluate(model, _train_eval, device)
+                print(f"    Train F1 took {_fmt_duration(time.time() - t_train_f1)}")
+            else:
+                train_f1 = None
+                train_prec = None
+                train_rec = None
 
-        print(f"    Computing val F1 + val loss (single pass)...")
-        t_val = time.time()
-        val_f1, val_prec, val_rec, _, _, val_loss = evaluate(model, val_loader, device,
-                                          class_weights=class_weights, epoch=epoch)
-        print(f"    Val eval took {_fmt_duration(time.time() - t_val)}")
+            print(f"    Computing val F1 + val loss (single pass)...")
+            t_val = time.time()
+            res = evaluate_scores(model, val_loader, device, class_weights=class_weights, epoch=epoch)
+            print(f"    Val eval took {_fmt_duration(time.time() - t_val)}")
+
+        if _improved(res[_sel_key], best_score):
+            best_score = res[_sel_key]
+            best_epoch = epoch
+            steps_since_improvement = 0
+            _save_best(res, epoch)
 
         gate_val = torch.sigmoid(model.gate_param).item()
-        if train_f1 is not None:
-            print(f"    Train Loss: {epoch_train_loss:.4f} | Train F1: {train_f1:.4f} | "
-                  f"Val F1: {val_f1:.4f} | Val Loss: {val_loss:.4f} | "
-                  f"Best: {best_val_f1:.4f} | Gate: {gate_val:.4f}")
-        else:
-            print(f"    Train Loss: {epoch_train_loss:.4f} | Val F1: {val_f1:.4f} | "
-                  f"Val Loss: {val_loss:.4f} | Best: {best_val_f1:.4f} | Gate: {gate_val:.4f}")
+        _train_part = f"Train F1: {train_f1:.4f} | " if train_f1 is not None else ""
+        print(f"    Train Loss: {epoch_train_loss:.4f} | {_train_part}"
+              f"Val F1: {res['f1']:.4f} | Val Loss: {res['loss']:.4f} | "
+              f"AP: {res['ap']:.4f} | F1@thr: {res['best_f1']:.4f} (thr={res['best_threshold']:.3f}) | "
+              f"Best {selection_metric}: {_fmt_best()} | Gate: {gate_val:.4f}")
 
         history["epoch_step"].append(global_step)
         history["epoch_train_loss"].append(epoch_train_loss)
         history["epoch_train_f1"].append(train_f1)
         history["epoch_train_precision"].append(train_prec)
         history["epoch_train_recall"].append(train_rec)
-        history["epoch_val_f1"].append(val_f1)
-        history["epoch_val_loss"].append(val_loss)
-        history["epoch_val_precision"].append(val_prec)
-        history["epoch_val_recall"].append(val_rec)
-
-        if val_f1 > best_val_f1:
-            best_val_f1 = val_f1
-            best_epoch = epoch
-            steps_since_improvement = 0
-            torch.save(model.state_dict(), best_model_path)
+        history["epoch_val_f1"].append(res["f1"])
+        history["epoch_val_loss"].append(res["loss"])
+        history["epoch_val_precision"].append(res["precision"])
+        history["epoch_val_recall"].append(res["recall"])
+        history["epoch_val_ap"].append(res["ap"])
+        history["epoch_val_best_f1"].append(res["best_f1"])
+        history["epoch_val_best_threshold"].append(res["best_threshold"])
 
         # Save checkpoint
-        _save_checkpoint(checkpoint_path, epoch, global_step, model,
-                        optimizer, scheduler, best_val_f1, steps_since_improvement,
-                        batch_step=batch_step, epoch_complete=True)
+        _checkpoint(epoch, epoch_complete=True)
         with open(history_path, "wb") as f:
             pickle.dump(history, f)
         if on_checkpoint:
             on_checkpoint(history, global_step, is_epoch_end=True)
         print(f"    Checkpoint saved (epoch {epoch}, step {global_step}, "
-              f"best_val_f1 {best_val_f1:.4f})")
+              f"best {selection_metric} {_fmt_best()})")
         _last_checkpoint_time = time.time()
 
-    print(f"\nTraining complete. Best val F1: {best_val_f1:.4f} | Total steps: {global_step}")
-    model.load_state_dict(torch.load(best_model_path, weights_only=True))
-    # Compute final train F1 on best model (using sampled loader)
-    print(f"    Computing train F1 on best model (epoch {best_epoch}, {_train_eval_label})...")
-    t_train_f1 = time.time()
-    final_train_f1, final_train_prec, final_train_rec, _, _, _ = evaluate(model, _train_eval, device)
-    print(f"    Train F1 took {_fmt_duration(time.time() - t_train_f1)}")
-    print(f"    Best model train F1: {final_train_f1:.4f} (P={final_train_prec:.4f} R={final_train_rec:.4f})")
-    history["final_train_f1"] = final_train_f1
-    history["final_train_precision"] = final_train_prec
-    history["final_train_recall"] = final_train_rec
-    history["best_epoch"] = best_epoch
-    with open(history_path, "wb") as f:
-        pickle.dump(history, f)
-    return model, history
+    return _finish(f"\nTraining complete. Best {selection_metric}: {_fmt_best()} | Total steps: {global_step}")
 
 
 def _save_checkpoint(path, epoch, global_step, model, optimizer, scheduler,
-                    best_val_f1, steps_since_improvement, loader_state=None,
+                    best_score, steps_since_improvement, loader_state=None,
                     batch_step=None, epoch_batch=None, epoch_complete=False,
-                    early_stopped=False):
+                    early_stopped=False, selection_metric="f1", best_epoch=0,
+                    ema_state=None):
     """Helper to save a training checkpoint.
 
     epoch_batch: micro-batches completed in `epoch` (for mid-epoch resume).
     epoch_complete: True for end-of-epoch checkpoints (resume starts at epoch + 1).
+    best_score is also stored as "best_val_f1" for older readers.
     """
     data = {
         "epoch": epoch,
@@ -898,9 +1068,14 @@ def _save_checkpoint(path, epoch, global_step, model, optimizer, scheduler,
         "model_state_dict": model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
         "scheduler_state_dict": scheduler.state_dict(),
-        "best_val_f1": best_val_f1,
+        "best_score": best_score,
+        "best_val_f1": best_score,
+        "selection_metric": selection_metric,
+        "best_epoch": best_epoch,
         "steps_since_improvement": steps_since_improvement,
     }
+    if ema_state is not None:
+        data["ema_state_dict"] = ema_state
     if loader_state is not None:
         data["loader_state"] = loader_state
     if epoch_batch is not None or epoch_complete:
