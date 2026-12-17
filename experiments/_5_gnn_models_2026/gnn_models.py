@@ -620,6 +620,11 @@ def train_model(model, train_loader, val_loader, experiment_dir,
                   f"({len(history['step'])} checkpoints, {len(history['epoch_step'])} epochs)")
         print(f"  Resumed at epoch {start_epoch}, global_step {global_step}, "
               f"best_val_f1 {best_val_f1:.4f}")
+        # Older checkpoints have no early_stopped flag: infer it from the patience counter
+        if ckpt.get("early_stopped") or (patience and steps_since_improvement >= patience):
+            print(f"  Checkpoint already early-stopped ({steps_since_improvement} checkpoints "
+                  f"without improvement, patience {patience}) — not training further.")
+            start_epoch = epochs + 1  # skip the training loop; go straight to the final evaluation
     elif resume:
         print(f"  No checkpoint found at {checkpoint_path}, starting from scratch.")
 
@@ -746,7 +751,8 @@ def train_model(model, train_loader, val_loader, experiment_dir,
                                     optimizer, scheduler, best_val_f1,
                                     steps_since_improvement, loader_state=_loader_st,
                                     batch_step=batch_step,
-                                    epoch_batch=_epoch_offset + step_in_epoch)
+                                    epoch_batch=_epoch_offset + step_in_epoch,
+                                    early_stopped=True)
                     model.load_state_dict(torch.load(best_model_path, weights_only=True))
                     # Compute final train F1 on best model (using sampled loader)
                     print(f"    Computing train F1 on best model (epoch {best_epoch}, {_train_eval_label})...")
@@ -876,7 +882,8 @@ def train_model(model, train_loader, val_loader, experiment_dir,
 
 def _save_checkpoint(path, epoch, global_step, model, optimizer, scheduler,
                     best_val_f1, steps_since_improvement, loader_state=None,
-                    batch_step=None, epoch_batch=None, epoch_complete=False):
+                    batch_step=None, epoch_batch=None, epoch_complete=False,
+                    early_stopped=False):
     """Helper to save a training checkpoint.
 
     epoch_batch: micro-batches completed in `epoch` (for mid-epoch resume).
@@ -887,6 +894,7 @@ def _save_checkpoint(path, epoch, global_step, model, optimizer, scheduler,
         "global_step": global_step,
         "batch_step": global_step if batch_step is None else batch_step,
         "epoch_complete": epoch_complete,
+        "early_stopped": early_stopped,
         "model_state_dict": model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
         "scheduler_state_dict": scheduler.state_dict(),

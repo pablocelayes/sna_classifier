@@ -243,11 +243,37 @@ def apply_hparam_overrides(args):
     print(f"Loaded tuned hparams from: {args.hparams_file}")
 
 
+def training_finished_reason(args):
+    """If the experiment's checkpoint says training is already over, return why; else None.
+
+    Lets chained/resubmitted jobs exit immediately instead of loading data and training
+    another interval past early stopping.
+    """
+    ckpt_path = os.path.join(args.experiment_dir, "training_checkpoint.pt")
+    if not os.path.exists(ckpt_path):
+        return None
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    since = ckpt.get("steps_since_improvement", 0)
+    # Older checkpoints have no early_stopped flag: infer it from the patience counter
+    if ckpt.get("early_stopped") or (args.patience and since >= args.patience):
+        return (f"checkpoint already early-stopped at step {ckpt.get('global_step')} "
+                f"({since} checkpoints without improvement, patience {args.patience})")
+    if ckpt.get("epoch_complete") and ckpt.get("epoch", 0) >= args.epochs:
+        return f"all {args.epochs} epochs already completed"
+    return None
+
+
 def select_device(spec):
     if spec != "auto":
         return torch.device(spec)
     if not torch.cuda.is_available():
-        return torch.device("cpu")
+        # Fail fast: a CPU run is ~4-5x slower and burns the job's time limit for little progress.
+        raise SystemExit(
+            "ERROR: --device auto but CUDA is not available on this node "
+            f"(CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', 'unset')}, "
+            f"node {os.environ.get('SLURMD_NODENAME', '?')}). Resubmit the job, or pass "
+            "--device cpu to train on CPU on purpose."
+        )
     # Use torch (not nvidia-smi) so indices match CUDA_VISIBLE_DEVICES set by SLURM.
     free = []
     for i in range(torch.cuda.device_count()):
@@ -1243,6 +1269,10 @@ def main():
         reset_training_artifacts(args.experiment_dir)
     else:
         print("RESET_GNN_TRAINING=False — resuming from existing checkpoint if available.")
+        reason = training_finished_reason(args)
+        if reason:
+            print(f"Nothing to do: {reason}. Use --reset-gnn-training to start a new run.")
+            return
 
     apply_hparam_overrides(args)
     seed_everything(args.seed)
