@@ -792,10 +792,14 @@ def train_model(model, train_loader, val_loader, experiment_dir,
         print(f"  Resumed at epoch {start_epoch}, global_step {global_step}, "
               f"best {selection_metric} {_fmt_best()}")
         # Older checkpoints have no early_stopped flag: infer it from the patience counter
-        if ckpt.get("early_stopped") or (patience and steps_since_improvement >= patience):
+        # Judge against the *current* patience, so raising it lets an early-stopped run continue
+        if patience and steps_since_improvement >= patience:
             print(f"  Checkpoint already early-stopped ({steps_since_improvement} checkpoints "
                   f"without improvement, patience {patience}) — not training further.")
             start_epoch = epochs + 1  # skip the training loop; go straight to the final evaluation
+        elif ckpt.get("early_stopped"):
+            print(f"  Checkpoint was early-stopped, but patience is now {patience or 'disabled'} "
+                  f"({steps_since_improvement} checkpoints without improvement so far) — resuming training.")
     elif resume:
         print(f"  No checkpoint found at {checkpoint_path}, starting from scratch.")
 

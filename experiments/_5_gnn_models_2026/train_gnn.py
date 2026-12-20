@@ -270,8 +270,9 @@ def training_finished_reason(args):
         return None
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     since = ckpt.get("steps_since_improvement", 0)
-    # Older checkpoints have no early_stopped flag: infer it from the patience counter
-    if ckpt.get("early_stopped") or (args.patience and since >= args.patience):
+    # Judge against the current patience (not the early_stopped flag), so raising
+    # --patience-steps lets an early-stopped run continue
+    if args.patience and since >= args.patience:
         return (f"checkpoint already early-stopped at step {ckpt.get('global_step')} "
                 f"({since} checkpoints without improvement, patience {args.patience})")
     if ckpt.get("epoch_complete") and ckpt.get("epoch", 0) >= args.epochs:
