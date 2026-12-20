@@ -505,7 +505,7 @@ def train_model(model, train_loader, val_loader, experiment_dir,
                 lr_schedule="linear", scheduler_mode="step",
                 count_optimizer_steps=True,
                 selection_metric="f1", min_delta=0.0, patience_start_step=0,
-                ema_decay=None):
+                ema_decay=None, lr_continue_on_resume=True):
     """Unified training loop with checkpointing and configurable settings.
 
     Args:
@@ -545,6 +545,10 @@ def train_model(model, train_loader, val_loader, experiment_dir,
             (floored at 0.01x) or cosine decay to the end of training.
             "epoch" (legacy): LinearLR warmup from 0.1x stepped once per epoch,
             then CosineAnnealingLR over epochs.
+        lr_continue_on_resume: step mode only. When resuming and the restored LR
+            differs from what the current schedule gives at that step (e.g.
+            `epochs` was raised), keep the restored LR and decay from there to
+            the end of the new horizon instead of jumping (default True).
         count_optimizer_steps: if True (default, matches 3.2b), global_step,
             log_every_n_steps and patience are counted in optimizer steps
             (one per gradient_accumulation_steps micro-batches). If False
@@ -619,7 +623,17 @@ def train_model(model, train_loader, val_loader, experiment_dir,
         _total_opt_steps = opt_steps_per_epoch * epochs
         _warmup_opt_steps = opt_steps_per_epoch * lr_warmup_epochs
 
+        # Optional re-anchoring set on resume: decay from (step0, factor0) instead of
+        # (warmup end, 1.0), so a changed horizon doesn't make the LR jump.
+        _lr_anchor = {}
+
         def _lr_lambda(step):
+            if _lr_anchor and step >= _lr_anchor["step"]:
+                s0, f0 = _lr_anchor["step"], _lr_anchor["factor"]
+                progress = min(1.0, (step - s0) / max(_total_opt_steps - s0, 1))
+                if lr_schedule == "cosine":
+                    return f0 * 0.5 * (1.0 + np.cos(np.pi * progress))
+                return max(0.01, f0 + (0.01 - f0) * progress) if f0 > 0.01 else f0
             if step < _warmup_opt_steps:
                 return step / max(_warmup_opt_steps, 1)
             progress = (step - _warmup_opt_steps) / max(_total_opt_steps - _warmup_opt_steps, 1)
@@ -732,6 +746,16 @@ def train_model(model, train_loader, val_loader, experiment_dir,
         model.load_state_dict(ckpt["model_state_dict"])
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+        if scheduler_mode == "step" and lr_continue_on_resume:
+            _sd = ckpt["scheduler_state_dict"]
+            _s0 = _sd["last_epoch"]
+            _f0 = _sd["_last_lr"][0] / _sd["base_lrs"][0]
+            _f_new = _lr_lambda(_s0)
+            if _s0 >= _warmup_opt_steps and abs(_f_new - _f0) > 1e-6 * max(_f0, 1e-12):
+                _lr_anchor.update(step=_s0, factor=_f0)
+                print(f"  LR schedule horizon changed: keeping restored LR {_f0:.4f}x at step {_s0} "
+                      f"(new schedule alone would give {_f_new:.4f}x) → {lr_schedule} decay to "
+                      f"step {_total_opt_steps}")
         global_step = ckpt["global_step"]
         # Older checkpoints have no batch_step: global_step was in micro-batches then
         batch_step = ckpt.get("batch_step", global_step)

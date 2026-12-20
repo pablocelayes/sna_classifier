@@ -139,6 +139,9 @@ def parse_args():
     g.add_argument("--min-delta", type=float, default=0.005,
                    help="Minimum improvement of --selection-metric that counts (resets patience, "
                         "replaces the best model).")
+    g.add_argument("--lr-continue-on-resume", action=argparse.BooleanOptionalAction, default=True,
+                   help="When resuming with a different LR horizon (e.g. more --epochs), keep the "
+                        "restored LR and decay from there to the new end instead of jumping")
     g.add_argument("--patience-after-warmup", action=argparse.BooleanOptionalAction, default=True,
                    help="Don't count checkpoints during the LR warmup against patience.")
     g.add_argument("--ema-decay", type=none_or_float, default=0.999,
@@ -1056,6 +1059,7 @@ def start_mlflow(args, n_train_users, lr, wd, warmup):
         "selection_metric": args.selection_metric,
         "min_delta": args.min_delta,
         "patience_after_warmup": args.patience_after_warmup,
+        "lr_continue_on_resume": args.lr_continue_on_resume,
         "ema_decay": args.ema_decay or "off",
         "train_f1_every_n_epochs": args.train_f1_every_n_epochs or "disabled",
         "max_val_samples": args.max_val_samples or "all",
@@ -1387,6 +1391,7 @@ def main():
                 min_delta=args.min_delta,
                 patience_start_step="warmup" if args.patience_after_warmup else 0,
                 ema_decay=args.ema_decay,
+                lr_continue_on_resume=args.lr_continue_on_resume,
             )
         finalize(args, history, mlflow_mod)
         status = "FINISHED"
