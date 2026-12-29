@@ -163,6 +163,11 @@ def parse_args():
     g.add_argument("--max-val-samples", type=none_or_int, default=100_000,
                    help="Fixed validation sample, at the natural positive rate ('none' = all).")
     g.add_argument("--max-train-eval-samples", type=none_or_int, default=25_000)
+    g.add_argument("--fast-sampling", action=argparse.BooleanOptionalAction, default=True,
+                   help="Precompute the graph node index once and cache each user's subgraph "
+                        "structure in memory, so epochs after the first skip the per-user "
+                        "whole-graph rescan (deterministic — identical samples). "
+                        "--no-fast-sampling uses the legacy per-call generation.")
     g.add_argument("--finetune-lr-factor", type=float, default=0.05)
     g.add_argument("--finetune-wd-factor", type=float, default=0.2)
     g.add_argument("--finetune-warmup-epochs", type=int, default=2)
@@ -392,6 +397,21 @@ def _sample_to_pyg_data(sample):
     )
 
 
+def _fast_user_pyg(graph, graph_index, struct_cache, group, uid, X, y):
+    """PyG Data list for a user's rows (X, y) via the cached per-user subgraph structure.
+
+    The structure (neighbor indices + subgraph edges) depends only on (user, graph), so it is
+    built once per user and reused for every epoch and both splits. create_gnn_train_val_samples
+    is deterministic, so this is identical to regenerating from scratch (verified by test).
+    """
+    key = (group, uid)
+    struct = struct_cache.get(key)
+    if struct is None:
+        struct = build_user_structure(uid, X.columns, graph, *graph_index)
+        struct_cache[key] = struct
+    return [_sample_to_pyg_data(s) for s in samples_from_structure(struct, X, y)]
+
+
 def _proportional_allocate(row_counts, max_samples):
     """Proportionally allocate max_samples across items (largest-remainder, min 1 each)."""
     total_available = sum(row_counts)
@@ -426,13 +446,16 @@ class ChunkedGNNTrainLoader:
     Supports deterministic mid-epoch resume via get_state()/set_resume_state().
     """
 
-    def __init__(self, user_items, user_data, graph, batch_size, chunk_size=10, target_pos_rate=None):
+    def __init__(self, user_items, user_data, graph, batch_size, chunk_size=10, target_pos_rate=None,
+                 graph_index=None, struct_cache=None):
         self.user_items = list(user_items)
         self.user_data = user_data
         self.graph = graph
         self.batch_size = batch_size
         self.chunk_size = chunk_size
         self.target_pos_rate = target_pos_rate
+        self.graph_index = graph_index          # (global_inds_map, twid_to_node) or None (legacy path)
+        self.struct_cache = struct_cache if struct_cache is not None else {}
         self._failed_users = []
         self._estimated_samples = None
         self._resume_state = None
@@ -482,9 +505,14 @@ class ChunkedGNNTrainLoader:
             for group, uid in chunk_users:
                 X_tr, X_te, y_tr, y_te = self.user_data[group][uid]
                 try:
-                    train_samples, _ = create_gnn_train_val_samples(uid, self.graph, X_tr, y_tr, X_te, y_te)
-                    for s in train_samples:
-                        chunk_data_list.append(_sample_to_pyg_data(s))
+                    if self.graph_index is not None:
+                        chunk_data_list.extend(
+                            _fast_user_pyg(self.graph, self.graph_index, self.struct_cache, group, uid, X_tr, y_tr)
+                        )
+                    else:
+                        train_samples, _ = create_gnn_train_val_samples(uid, self.graph, X_tr, y_tr, X_te, y_te)
+                        for s in train_samples:
+                            chunk_data_list.append(_sample_to_pyg_data(s))
                 except Exception as e:
                     self._failed_users.append((group, uid, str(e)))
                     continue
@@ -537,8 +565,11 @@ class CachedValLoader:
 
     CHUNK_SIZE = 1000  # samples per chunk file
 
-    def __init__(self, val_user_splits, user_data, graph, batch_size, max_samples=None, cache_path=None):
+    def __init__(self, val_user_splits, user_data, graph, batch_size, max_samples=None, cache_path=None,
+                 graph_index=None, struct_cache=None):
         self.batch_size = batch_size
+        self.graph_index = graph_index
+        self.struct_cache = struct_cache if struct_cache is not None else {}
         self._cache_path = cache_path
         self._total_samples = 0
         self._label_counts = {}
@@ -606,23 +637,37 @@ class CachedValLoader:
             n_keep = allocations[i]
 
             try:
-                if do_subsample:
+                if self.graph_index is not None:
+                    # Pick the split's rows, then build PyG samples from the cached user structure.
                     if split_name == "test":
-                        idx = np.random.choice(X_te.shape[0], size=min(n_keep, X_te.shape[0]), replace=False)
-                        _, samples = create_gnn_train_val_samples(
-                            uid, graph, X_tr.iloc[:1], y_tr.iloc[:1], X_te.iloc[idx], y_te.iloc[idx]
-                        )
+                        idx = (np.random.choice(X_te.shape[0], size=min(n_keep, X_te.shape[0]), replace=False)
+                               if do_subsample else slice(None))
+                        X_split, y_split = X_te.iloc[idx], y_te.iloc[idx]
                     else:
-                        idx = np.random.choice(X_tr.shape[0], size=min(n_keep, X_tr.shape[0]), replace=False)
-                        samples, _ = create_gnn_train_val_samples(
-                            uid, graph, X_tr.iloc[idx], y_tr.iloc[idx], X_te.iloc[:1], y_te.iloc[:1]
-                        )
+                        idx = (np.random.choice(X_tr.shape[0], size=min(n_keep, X_tr.shape[0]), replace=False)
+                               if do_subsample else slice(None))
+                        X_split, y_split = X_tr.iloc[idx], y_tr.iloc[idx]
+                    pyg_samples = _fast_user_pyg(graph, self.graph_index, self.struct_cache, group, uid,
+                                                 X_split, y_split)
                 else:
-                    train_samples, test_samples = create_gnn_train_val_samples(uid, graph, X_tr, y_tr, X_te, y_te)
-                    samples = train_samples if split_name == "train" else test_samples
+                    if do_subsample:
+                        if split_name == "test":
+                            idx = np.random.choice(X_te.shape[0], size=min(n_keep, X_te.shape[0]), replace=False)
+                            _, samples = create_gnn_train_val_samples(
+                                uid, graph, X_tr.iloc[:1], y_tr.iloc[:1], X_te.iloc[idx], y_te.iloc[idx]
+                            )
+                        else:
+                            idx = np.random.choice(X_tr.shape[0], size=min(n_keep, X_tr.shape[0]), replace=False)
+                            samples, _ = create_gnn_train_val_samples(
+                                uid, graph, X_tr.iloc[idx], y_tr.iloc[idx], X_te.iloc[:1], y_te.iloc[:1]
+                            )
+                    else:
+                        train_samples, test_samples = create_gnn_train_val_samples(uid, graph, X_tr, y_tr, X_te, y_te)
+                        samples = train_samples if split_name == "train" else test_samples
+                    pyg_samples = [_sample_to_pyg_data(s) for s in samples]
 
-                for s in samples:
-                    pending_samples.append(_sample_to_pyg_data(s))
+                for data in pyg_samples:
+                    pending_samples.append(data)
                     if len(pending_samples) >= self.CHUNK_SIZE:
                         _flush_chunk()
             except Exception as e:
@@ -671,10 +716,13 @@ class SampledTrainEvalLoader:
 
     CHUNK_SIZE = 10  # users per chunk during iteration
 
-    def __init__(self, train_user_items, user_data, graph, batch_size, max_samples, metadata_path):
+    def __init__(self, train_user_items, user_data, graph, batch_size, max_samples, metadata_path,
+                 graph_index=None, struct_cache=None):
         self.user_data = user_data
         self.graph = graph
         self.batch_size = batch_size
+        self.graph_index = graph_index
+        self.struct_cache = struct_cache if struct_cache is not None else {}
         self._failed_users = []
         self._total_samples = 0
         self._label_counts = {}
@@ -732,12 +780,18 @@ class SampledTrainEvalLoader:
                 group, uid, row_indices = alloc["group"], alloc["uid"], alloc["row_indices"]
                 X_tr, X_te, y_tr, y_te = self.user_data[group][uid]
                 try:
-                    train_samples, _ = create_gnn_train_val_samples(
-                        uid, self.graph, X_tr.iloc[row_indices], y_tr.iloc[row_indices],
-                        X_te.iloc[:1], y_te.iloc[:1],
-                    )
-                    for s in train_samples:
-                        buffer.append(_sample_to_pyg_data(s))
+                    if self.graph_index is not None:
+                        buffer.extend(_fast_user_pyg(
+                            self.graph, self.graph_index, self.struct_cache, group, uid,
+                            X_tr.iloc[row_indices], y_tr.iloc[row_indices],
+                        ))
+                    else:
+                        train_samples, _ = create_gnn_train_val_samples(
+                            uid, self.graph, X_tr.iloc[row_indices], y_tr.iloc[row_indices],
+                            X_te.iloc[:1], y_te.iloc[:1],
+                        )
+                        for s in train_samples:
+                            buffer.append(_sample_to_pyg_data(s))
                 except Exception as e:
                     self._failed_users.append((group, uid, str(e)))
                     continue
@@ -879,11 +933,13 @@ def build_user_assignments(user_data, test_groups):
     return train_user_items, val_user_splits
 
 
-def build_loaders(args, graph, user_data, train_user_items, val_user_splits):
+def build_loaders(args, graph, user_data, train_user_items, val_user_splits,
+                  graph_index=None, struct_cache=None):
     train_loader = ChunkedGNNTrainLoader(
         train_user_items, user_data, graph,
         batch_size=args.batch_size, chunk_size=args.train_chunk_size,
         target_pos_rate=args.target_pos_rate,
+        graph_index=graph_index, struct_cache=struct_cache,
     )
     print(f"\nTrain loader: {len(train_user_items)} users, "
           f"chunk_size={args.train_chunk_size}, batch_size={args.batch_size}")
@@ -908,6 +964,7 @@ def build_loaders(args, graph, user_data, train_user_items, val_user_splits):
     val_loader = CachedValLoader(
         val_user_splits, user_data, graph,
         batch_size=args.batch_size, max_samples=args.max_val_samples, cache_path=val_cache_path,
+        graph_index=graph_index, struct_cache=struct_cache,
     )
     lc = val_loader.get_label_counts()
     print(f"\nVal loader: {val_loader.total_samples} cached samples, {len(val_loader)} batches")
@@ -917,6 +974,7 @@ def build_loaders(args, graph, user_data, train_user_items, val_user_splits):
         train_user_items, user_data, graph,
         batch_size=args.batch_size, max_samples=args.max_train_eval_samples,
         metadata_path=os.path.join(args.experiment_dir, f"train_eval_metadata_{args.max_train_eval_samples}.json"),
+        graph_index=graph_index, struct_cache=struct_cache,
     )
     lc = train_eval_loader.get_label_counts()
     print(f"\nTrain-eval loader: {train_eval_loader.total_samples} samples, {len(train_eval_loader)} batches")
@@ -1064,6 +1122,7 @@ def start_mlflow(args, n_train_users, lr, wd, warmup):
         "train_f1_every_n_epochs": args.train_f1_every_n_epochs or "disabled",
         "max_val_samples": args.max_val_samples or "all",
         "max_train_eval_samples": args.max_train_eval_samples or "all",
+        "fast_sampling": args.fast_sampling,
         "ff_hidden_dim": FF_HIDDEN_DIM,
         "gcn_hidden_dim": GCN_HIDDEN_DIM,
         "transformer_dim": TRANSFORMER_DIM,
@@ -1306,8 +1365,10 @@ def main():
     os.chdir(SCRIPT_DIR)
 
     global RetweetGNN, train_model, create_gnn_train_val_samples, load_dataframe_raw
+    global build_graph_index, build_user_structure, samples_from_structure
     from gnn_models import RetweetGNN, train_model
-    from utils import create_gnn_train_val_samples, load_dataframe_raw
+    from utils import (create_gnn_train_val_samples, load_dataframe_raw,
+                       build_graph_index, build_user_structure, samples_from_structure)
 
     if args.graph_path is None:
         from tw_dataset.settings import IG_GRAPH_PATH
@@ -1342,10 +1403,23 @@ def main():
     print(f"Graph loaded: {graph.number_of_nodes()} nodes, {graph.number_of_edges()} edges "
           f"({time.time() - t0:.0f}s)")
 
+    # Fast sampling: build the whole-graph node index once (instead of once per user per epoch)
+    # and share a per-user structure cache across all loaders.
+    graph_index, struct_cache = None, None
+    if args.fast_sampling:
+        t0 = time.time()
+        graph_index = build_graph_index(graph)
+        struct_cache = {}
+        print(f"Fast sampling ON: built graph node index ({len(graph_index[0])} twids, "
+              f"{time.time() - t0:.0f}s); per-user structures cached in memory.")
+    else:
+        print("Fast sampling OFF: regenerating samples per call (legacy path).")
+
     user_data, test_groups, valid_users = load_users(args)
     train_user_items, val_user_splits = build_user_assignments(user_data, test_groups)
     train_loader, class_weights, val_loader, train_eval_loader = build_loaders(
-        args, graph, user_data, train_user_items, val_user_splits
+        args, graph, user_data, train_user_items, val_user_splits,
+        graph_index=graph_index, struct_cache=struct_cache,
     )
 
     model, apply_init = build_model(args, device)
