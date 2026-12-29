@@ -250,8 +250,15 @@ class ParquetGNNLoader:
 class RetweetGNN(nn.Module):
     def __init__(self, embeddings_path, device, ff_hidden_dim=256, gcn_hidden_dim=128,
                  transformer_dim=128, transformer_heads=4, num_classes=2, dropout=0.3,
-                 q=0.25, K=1, drop_edge_rate=0.2):
+                 q=0.25, K=1, drop_edge_rate=0.2, gate_mode="learned"):
         super().__init__()
+        if gate_mode not in ("learned", "shortcut_only", "gnn_only"):
+            raise ValueError(f"gate_mode must be learned/shortcut_only/gnn_only, got {gate_mode!r}")
+        # learned: blend both branches by sigmoid(gate_param) (default).
+        # shortcut_only: gate fixed to 0 -> output is the 2-feature shortcut head alone
+        #                (GNN branch gets no gradient); a diagnostic baseline.
+        # gnn_only:      gate fixed to 1 -> output is the GNN branch alone (shortcut dropped).
+        self.gate_mode = gate_mode
         self.drop_edge_rate = drop_edge_rate
         self.flag_scale = nn.Parameter(torch.tensor(10.0))
         self.lookup = PretrainedEmbeddingLookup(embeddings_path, device)
@@ -285,6 +292,14 @@ class RetweetGNN(nn.Module):
             nn.Linear(transformer_dim // 2, num_classes),
         )
         self.dropout = nn.Dropout(dropout)
+
+    def effective_gate(self):
+        """The gate value actually used in forward, honoring gate_mode (for logging)."""
+        if self.gate_mode == "shortcut_only":
+            return 0.0
+        if self.gate_mode == "gnn_only":
+            return 1.0
+        return torch.sigmoid(self.gate_param).item()
 
     def _drop_edges(self, edge_index, edge_attr=None):
         """Randomly drop edges during training (DropEdge regularization)."""
@@ -335,7 +350,12 @@ class RetweetGNN(nn.Module):
         node_counts = (node_counts / 50.0).unsqueeze(-1)
         shortcuts = torch.cat([rt_frac, node_counts], dim=-1)
 
-        gate = torch.sigmoid(self.gate_param)
+        if self.gate_mode == "shortcut_only":
+            gate = 0.0   # GNN branch contributes nothing and gets no gradient
+        elif self.gate_mode == "gnn_only":
+            gate = 1.0   # shortcut branch dropped
+        else:
+            gate = torch.sigmoid(self.gate_param)
         shortcut_logits = self.shortcut_head(shortcuts)
         gnn_logits = self.gnn_head(central_x)
         logits = (1 - gate) * shortcut_logits + gate * gnn_logits
@@ -936,7 +956,7 @@ def train_model(model, train_loader, val_loader, experiment_dir,
                     res = evaluate_scores(model, val_loader, device,
                                           class_weights=class_weights, epoch=epoch)
                 print(f"    Val eval took {_fmt_duration(time.time() - t_val)}")
-                gate_val = torch.sigmoid(model.gate_param).item()
+                gate_val = model.effective_gate()
 
                 score = res[_sel_key]
                 _counting = global_step > _patience_start
@@ -1043,7 +1063,7 @@ def train_model(model, train_loader, val_loader, experiment_dir,
             steps_since_improvement = 0
             _save_best(res, epoch)
 
-        gate_val = torch.sigmoid(model.gate_param).item()
+        gate_val = model.effective_gate()
         _train_part = f"Train F1: {train_f1:.4f} | " if train_f1 is not None else ""
         print(f"    Train Loss: {epoch_train_loss:.4f} | {_train_part}"
               f"Val F1: {res['f1']:.4f} | Val Loss: {res['loss']:.4f} | "

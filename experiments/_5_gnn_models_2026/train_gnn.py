@@ -168,6 +168,11 @@ def parse_args():
                         "structure in memory, so epochs after the first skip the per-user "
                         "whole-graph rescan (deterministic — identical samples). "
                         "--no-fast-sampling uses the legacy per-call generation.")
+    g.add_argument("--gate-mode", choices=["learned", "shortcut_only", "gnn_only"], default="learned",
+                   help="Blend of the two prediction branches. 'learned' (default): sigmoid(gate_param). "
+                        "'shortcut_only': gate=0, output is the 2-feature shortcut head alone "
+                        "(GNN gets no gradient). 'gnn_only': gate=1, output is the GNN branch alone. "
+                        "The two fixed modes are Tier-0 diagnostics for how much the graph adds.")
     g.add_argument("--finetune-lr-factor", type=float, default=0.05)
     g.add_argument("--finetune-wd-factor", type=float, default=0.2)
     g.add_argument("--finetune-warmup-epochs", type=int, default=2)
@@ -996,6 +1001,7 @@ def build_model(args, device):
         device=device,
         dropout=args.dropout,
         drop_edge_rate=args.drop_edge_rate,
+        gate_mode=args.gate_mode,
     ).to(device)
 
     # Only apply init weights on a fresh start (never when resuming this experiment).
@@ -1123,6 +1129,7 @@ def start_mlflow(args, n_train_users, lr, wd, warmup):
         "max_val_samples": args.max_val_samples or "all",
         "max_train_eval_samples": args.max_train_eval_samples or "all",
         "fast_sampling": args.fast_sampling,
+        "gate_mode": args.gate_mode,
         "ff_hidden_dim": FF_HIDDEN_DIM,
         "gcn_hidden_dim": GCN_HIDDEN_DIM,
         "transformer_dim": TRANSFORMER_DIM,
