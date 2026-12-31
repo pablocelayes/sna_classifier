@@ -22,3 +22,4 @@ accesoserver.txt
 .ipynb_checkpoints
 *.lda
 *.lda.state
+.idea/
