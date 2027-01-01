@@ -388,7 +388,26 @@ def _sample_to_pyg_data(sample):
         ei_arr = np.array(ei, dtype=np.int64) if not isinstance(ei, np.ndarray) else ei.astype(np.int64)
         edge_index = torch.from_numpy(ei_arr).t().contiguous()
     else:
+        ei_arr = np.empty((0, 2), dtype=np.int64)
         edge_index = torch.zeros((2, 0), dtype=torch.long)
+
+    # Direction 1: per-node relation to the central node (local id 0). Inlined mirror of
+    # gnn_models.central_relation (kept here to avoid a module-level gnn_models import; the
+    # loaders used for training build Data via this function, not RetweetDataset).
+    #   0=central, 1=2-hop, 2=followee (central->node), 3=follower (node->central), 4=reciprocal
+    rel = np.ones(num_nodes, dtype=np.int64)
+    ei_pairs = ei_arr.reshape(-1, 2)
+    if len(ei_pairs):
+        s_, d_ = ei_pairs[:, 0], ei_pairs[:, 1]
+        is_followee = np.zeros(num_nodes, dtype=bool)
+        is_follower = np.zeros(num_nodes, dtype=bool)
+        is_followee[d_[s_ == 0]] = True
+        is_follower[s_[d_ == 0]] = True
+        rel[is_followee & ~is_follower] = 2
+        rel[is_follower & ~is_followee] = 3
+        rel[is_followee & is_follower] = 4
+    rel[0] = 0
+    central_relation = torch.from_numpy(rel)
 
     label = torch.tensor(int(sample["label"]), dtype=torch.long)
 
@@ -396,6 +415,7 @@ def _sample_to_pyg_data(sample):
         user_ids=user_ids,
         retweet_flag=retweet_flag,
         edge_index=edge_index,
+        central_relation=central_relation,
         y=label,
         num_nodes=num_nodes,
         central_mask=torch.zeros(num_nodes, dtype=torch.bool).index_fill_(0, torch.tensor([0]), True),
