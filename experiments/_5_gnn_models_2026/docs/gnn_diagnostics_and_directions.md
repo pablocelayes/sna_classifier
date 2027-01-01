@@ -1,6 +1,6 @@
 # GNN Retweet Prediction — Diagnostics & Improvement Directions
 
-_Last updated: 2026-12-31 · branch `2026gnns`_
+_Last updated: 2027-01-01 · branch `2026gnns`_
 
 This document collects what we have measured about the current GNN architecture for
 retweet prediction, why the graph branch is underperforming, and the most promising
@@ -78,20 +78,30 @@ frozen pretrained MagNet embeddings  +  per-node retweet_flag
 |--------------------------|-----------------|-----------------|-----------------------------------------|
 | `v3_full_ap_ema`         | ~0.034 (learned)| —               | **Gate collapsed to ~97% shortcut**     |
 | `shortcut_only` (gate=0) | 0.0000 (forced) | **≈ 0.438**     | 2-feature head alone matches blended best |
-| `gnn_only` (gate=1)      | 1.0000 (forced) | **≈ 0.027**     | Flat; at/below base rate 0.0735         |
+| `gnn_only` (gate=1)      | 1.0000 (forced) | **≈ 0.027–0.032** | Full run: crawls from 0.0272 init to 0.0322 peak; no real ranking signal |
 
-`gnn_only` training (job 1202391, overnight, epoch 1):
+`gnn_only` training (job 1202391, full run — 4 epochs, ~43 h, cancelled after epoch 3
+since the answer was settled; warmup = 2 epochs):
 
-| Checkpoint                | Val Loss | AP     | Val F1 |
-|---------------------------|----------|--------|--------|
-| init (pretrained)         | 2.84     | 0.0272 | 0.053  |
-| step 4000 (µbatch 16k)    | 2.63     | 0.0272 | 0.055  |
-| step 8000 (µbatch 32k)    | **1.90** | 0.0275 | 0.054  |
+| Stage                     | Val Loss | AP        | Val F1 | Best AP | No-improve |
+|---------------------------|----------|-----------|--------|---------|------------|
+| init (pretrained)         | 2.84     | 0.0272    | 0.053  | 0.0272  | —          |
+| step 4000 (µbatch 16k)    | 2.63     | 0.0272    | 0.055  | 0.0272  | warmup     |
+| step 8000 (µbatch 32k)    | 1.90     | 0.0275    | 0.054  | 0.0272  | warmup     |
+| ~end epoch 2              | 0.64     | 0.0314    | 0.059  | 0.0272  | —          |
+| step 32000 (epoch 3)      | 0.66     | 0.0320    | 0.058  | 0.0272  | 1/4        |
+| step 36000 (epoch 3)      | **0.66** | **0.0322**| 0.057  | 0.0272  | 2/4        |
 
-**Read:** the pure-GNN branch learns to *calibrate* (val loss falls steadily) but gains
-**zero ranking power** (AP dead flat at ~0.027). In isolation the directed MagNet branch
-carries essentially no rank-discriminative signal — which is exactly why the learned gate
-collapsed onto the shortcut.
+**Read:** the pure-GNN branch learns to *calibrate* — val loss collapses **2.84 → 0.64**
+(it matches the base rate) — but gains **essentially zero ranking power**: AP crawls only
+**0.0272 → 0.0322** across the whole run. That ~0.005 total rise sits right at the
+`min_delta` threshold, so **"Best AP" never updated past the initialization value** and
+model selection counted 2/4 non-improving checkpoints before we cancelled. This holds
+*well past warmup*, so it is **not** an under-training or warmup artifact: in isolation the
+directed MagNet branch carries no rank-discriminative signal on this graph — which is
+exactly why the learned gate collapsed onto the shortcut. F1/recall wobble (R 0.31 → 0.19
+→ 0.24) is just the decision threshold sliding over a flat ranking. Against shortcut's
+AP ≈ 0.438, this is a clean negative result for the current architecture.
 
 ### 2.2 Edge homophily / assortativity (`edge_homophily.py`, 20k val samples)
 
