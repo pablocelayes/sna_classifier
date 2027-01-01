@@ -29,7 +29,38 @@ from sklearn.utils.class_weight import compute_class_weight
 from torch_geometric.data import Data, Dataset, Batch
 from torch_geometric.loader import DataLoader
 from torch_geometric.nn import TransformerConv
+from torch_geometric.utils import softmax as geo_softmax
 from torch_geometric_signed_directed.nn.directed import MagNetConv
+
+
+# ---------------------------------------------------------------------------
+# Central-relation features (Direction 1)
+# ---------------------------------------------------------------------------
+def central_relation(edge_arr, num_nodes):
+    """Per-node relation to the central node (local id 0), for Direction 1.
+
+    Categories:
+      0 = central, 1 = 2-hop (not adjacent to central),
+      2 = followee (central -> node), 3 = follower (node -> central),
+      4 = reciprocal.
+
+    Convention: an edge ``src -> dst`` means ``src follows dst``.
+    edge_arr: (E, 2) int array of local [src, dst] pairs (node 0 = central).
+    Returns a long tensor of shape [num_nodes].
+    """
+    rel = np.ones(num_nodes, dtype=np.int64)          # default: 2-hop / not adjacent
+    edge_arr = np.asarray(edge_arr).reshape(-1, 2)
+    if len(edge_arr):
+        src, dst = edge_arr[:, 0], edge_arr[:, 1]
+        is_followee = np.zeros(num_nodes, dtype=bool)
+        is_follower = np.zeros(num_nodes, dtype=bool)
+        is_followee[dst[src == 0]] = True             # central -> node  (node is a followee)
+        is_follower[src[dst == 0]] = True             # node -> central  (node is a follower)
+        rel[is_followee & ~is_follower] = 2
+        rel[is_follower & ~is_followee] = 3
+        rel[is_followee & is_follower] = 4
+    rel[0] = 0                                        # central itself
+    return torch.from_numpy(rel)
 
 
 # ---------------------------------------------------------------------------
@@ -77,6 +108,7 @@ class RetweetDataset(Dataset):
             user_ids=user_ids,
             retweet_flag=retweet_flag,
             edge_index=edge_index,
+            central_relation=central_relation(s["edge_index"], num_nodes),
             y=label,
             num_nodes=num_nodes,
             central_mask=torch.zeros(num_nodes, dtype=torch.bool).index_fill_(0, torch.tensor([0]), True)
@@ -195,6 +227,7 @@ class ParquetGNNLoader:
             user_ids=user_ids,
             retweet_flag=retweet_flag,
             edge_index=edge_index,
+            central_relation=central_relation(s["edge_index"], num_nodes),
             y=label,
             num_nodes=num_nodes,
             central_mask=torch.zeros(num_nodes, dtype=torch.bool).index_fill_(
@@ -250,7 +283,8 @@ class ParquetGNNLoader:
 class RetweetGNN(nn.Module):
     def __init__(self, embeddings_path, device, ff_hidden_dim=256, gcn_hidden_dim=128,
                  transformer_dim=128, transformer_heads=4, num_classes=2, dropout=0.3,
-                 q=0.25, K=1, drop_edge_rate=0.2, gate_mode="learned"):
+                 q=0.25, K=1, drop_edge_rate=0.2, gate_mode="learned",
+                 rel_embed_dim=16, attn_dim=64):
         super().__init__()
         if gate_mode not in ("learned", "shortcut_only", "gnn_only"):
             raise ValueError(f"gate_mode must be learned/shortcut_only/gnn_only, got {gate_mode!r}")
@@ -263,7 +297,11 @@ class RetweetGNN(nn.Module):
         self.flag_scale = nn.Parameter(torch.tensor(10.0))
         self.lookup = PretrainedEmbeddingLookup(embeddings_path, device)
         embed_dim = self.lookup.embedding_dim
-        ff_input_dim = embed_dim + 1
+        # Direction 1: each node also carries a learned embedding of its relation to the
+        # central node (central / 2-hop / followee / follower / reciprocal; see central_relation()).
+        self.rel_embed_dim = rel_embed_dim
+        self.rel_embed = nn.Embedding(5, rel_embed_dim)
+        ff_input_dim = embed_dim + 1 + rel_embed_dim
 
         self.ff = nn.Sequential(
             nn.Linear(ff_input_dim, ff_hidden_dim),
@@ -283,11 +321,22 @@ class RetweetGNN(nn.Module):
         )
         self.post_transformer_norm = nn.LayerNorm(transformer_dim)
         self.gate_param = nn.Parameter(torch.tensor(0.0))  # start at 50/50 so GNN branch is used
+
+        # Direction 2: attention-pool the post-GNN states of the ACTIVE neighbors, with the
+        # central node as the query. Keys/values are relation-aware (node state ++ relation
+        # embedding), so 1-hop active neighbors can be upweighted.
+        self.attn_dim = attn_dim
+        self.active_q = nn.Linear(transformer_dim, attn_dim)
+        self.active_k = nn.Linear(transformer_dim + rel_embed_dim, attn_dim)
+        self.active_v = nn.Linear(transformer_dim + rel_embed_dim, transformer_dim)
+        self.no_active_token = nn.Parameter(torch.zeros(transformer_dim))  # empty-pool fallback
+
         self.shortcut_head = nn.Sequential(
             nn.Linear(2, 16), nn.GELU(), nn.Linear(16, num_classes),
         )
+        # gnn_head now reads central state concatenated with the active-neighborhood pool.
         self.gnn_head = nn.Sequential(
-            nn.Linear(transformer_dim, transformer_dim // 2),
+            nn.Linear(transformer_dim * 2, transformer_dim // 2),
             nn.GELU(), nn.Dropout(dropout),
             nn.Linear(transformer_dim // 2, num_classes),
         )
@@ -318,13 +367,14 @@ class RetweetGNN(nn.Module):
         edge_index = data.edge_index
         batch = data.batch
         central_mask = data.central_mask
+        rel = self.rel_embed(data.central_relation)  # Direction 1: [N, rel_embed_dim]
 
         # DropEdge: randomly remove edges during training
         edge_index, _ = self._drop_edges(edge_index)
 
         with torch.no_grad():
             pretrained = self.lookup(user_ids)
-        x = torch.cat([pretrained, self.flag_scale * retweet_flag], dim=-1)
+        x = torch.cat([pretrained, self.flag_scale * retweet_flag, rel], dim=-1)
         x = self.ff(x)
 
         x_real, x_imag = x, torch.zeros_like(x)
@@ -338,10 +388,29 @@ class RetweetGNN(nn.Module):
         x = self.transformer(x, edge_index, edge_attr=edge_attr)
         x = F.gelu(x)
         x = self.post_transformer_norm(x)
-        central_x = x[central_mask]
+        central_x = x[central_mask]  # [G, D], ordered by graph id
 
         num_graphs = data.batch.max().item() + 1
         non_central = ~central_mask
+
+        # --- Direction 2: attention pool over the ACTIVE neighbors (central = query) ---
+        active = (retweet_flag.squeeze(-1) > 0.5) & non_central
+        a_idx = active.nonzero(as_tuple=True)[0]              # active node indices
+        a_batch = batch[a_idx]                                # graph id per active node
+        a_feat = torch.cat([x[a_idx], rel[a_idx]], dim=-1)    # relation-aware key/value input
+        q = self.active_q(central_x)[a_batch]                 # [A, attn_dim]
+        k = self.active_k(a_feat)                             # [A, attn_dim]
+        scores = (q * k).sum(-1) / (self.attn_dim ** 0.5)     # [A]
+        alpha = geo_softmax(scores, a_batch, num_nodes=num_graphs)  # per-graph softmax
+        v = self.active_v(a_feat)                             # [A, D]
+        active_pool = torch.zeros(num_graphs, v.size(-1), device=x.device, dtype=v.dtype)
+        active_pool.index_add_(0, a_batch, alpha.unsqueeze(-1) * v)
+        has_active = torch.zeros(num_graphs, dtype=torch.bool, device=x.device)
+        has_active[a_batch] = True
+        # graphs with no active neighbor (the ~88% case) get a learned fallback token
+        active_pool = torch.where(has_active.unsqueeze(-1), active_pool,
+                                  self.no_active_token.to(active_pool.dtype))
+        central_x = torch.cat([central_x, active_pool], dim=-1)  # fed to gnn_head below
         nc_flags = retweet_flag[non_central].squeeze()
         nc_batch = batch[non_central]
         rt_sum = torch.zeros(num_graphs, device=x.device).scatter_add_(0, nc_batch, nc_flags)

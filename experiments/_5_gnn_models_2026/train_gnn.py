@@ -1016,7 +1016,17 @@ def build_model(args, device):
     if apply_init:
         print(f"Loading pre-trained weights from: {args.init_weights_path}")
         state_dict = torch.load(args.init_weights_path, map_location=device, weights_only=False)
-        missing, unexpected = model.load_state_dict(state_dict, strict=False)
+        # The Direction 1/2 architecture adds rel_embed + active-pool attention and widens
+        # gnn_head. strict=False ignores missing/unexpected keys but NOT shape mismatches, so
+        # drop any checkpoint key that is absent or shape-incompatible (those get random init);
+        # the frozen embeddings, FF, MagNet, Transformer and shortcut head still transfer.
+        model_sd = model.state_dict()
+        filtered = {k: v for k, v in state_dict.items()
+                    if k in model_sd and v.shape == model_sd[k].shape}
+        dropped = [k for k in state_dict if k not in filtered]
+        missing, unexpected = model.load_state_dict(filtered, strict=False)
+        if dropped:
+            print(f"  Dropped {len(dropped)} incompatible checkpoint keys (shape mismatch/absent): {dropped}")
         if missing:
             print(f"  Missing keys (will use random init): {missing}")
         if unexpected:
